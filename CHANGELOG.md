@@ -20,6 +20,7 @@ All notable changes to this project will be documented in this file.
   only list clients of the card being shown
 - A discrete card's VRAM page notes how much the driver has spilled into
   system RAM
+- The GPU memory page carries a DISCRETE or UNIFIED tag beside its title
 
 ## 1.6.0 - 2026-12-21 (orospakr fork)
 

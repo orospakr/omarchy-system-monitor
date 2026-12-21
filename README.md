@@ -70,7 +70,7 @@ slides back.
   </tr>
   <tr>
     <td valign="top"><img src="docs/screenshots/drilldown-gpu.png" alt="GPU page: card load, temperature and shared memory, history, and the processes keeping the GPU busy" width="380"></td>
-    <td valign="top"><img src="docs/screenshots/drilldown-gpu-memory.png" alt="GPU Memory page on an AMD APU: GPU memory as a share of all RAM with the driver's cap, history, and the processes holding the most VRAM plus GTT" width="380"></td>
+    <td valign="top"><img src="docs/screenshots/drilldown-gpu-memory.png" alt="GPU Memory page on an AMD APU, tagged UNIFIED: GPU memory as a share of all RAM with the driver's cap, history, and the processes holding the most VRAM plus GTT" width="380"></td>
   </tr>
 </table>
 
@@ -109,6 +109,7 @@ going wrong. So the tile changes with the kind of GPU:
 | Meter mark | none | a tick where the driver's cap falls (amdgpu: carve-out plus GTT size) |
 | Warning colours | against VRAM | against the cap, the point where allocations start failing |
 | Page summary | adds VRAM spilled into system RAM (GTT) | adds the cap |
+| Page tag | DISCRETE | UNIFIED |
 
 The kind is detected per card at startup. An AMD APU is recognised by its
 `vddnb` voltage sensor, which amdgpu gives only APUs (the same test

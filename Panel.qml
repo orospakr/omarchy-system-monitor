@@ -623,6 +623,12 @@ Panel {
     return ""
   }
 
+  // The GPU memory page says which kind of memory it is reading.
+  function routeTag(route) {
+    if (route !== "vram" || !hasGpuMemory) return ""
+    return gpuMemoryUnified ? "UNIFIED" : "DISCRETE"
+  }
+
   function routeValue(route) {
     if (route === "cpu") return percent(metrics.cpuPercent)
     if (route === "memory") return percent(metrics.memoryPercent)
@@ -2015,15 +2021,48 @@ Panel {
             anchors.verticalCenter: parent.verticalCenter
             spacing: Style.space(1)
 
-            Text {
+            Row {
               width: parent.width
-              text: root.routeTitle(detailPage.route)
-              textFormat: Text.PlainText
-              color: root.foreground
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.subtitle
-              font.bold: true
-              elide: Text.ElideRight
+              spacing: Style.space(6)
+
+              Text {
+                id: titleText
+                width: Math.min(implicitWidth, parent.width - (routeTag.visible ? routeTag.width + parent.spacing : 0))
+                text: root.routeTitle(detailPage.route)
+                textFormat: Text.PlainText
+                color: root.foreground
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.subtitle
+                font.bold: true
+                elide: Text.ElideRight
+              }
+
+              // A label, not a control: outlined in the muted colour so it
+              // does not read as a button.
+              Rectangle {
+                id: routeTag
+                readonly property string label: root.routeTag(detailPage.route)
+                visible: label !== ""
+                anchors.verticalCenter: titleText.verticalCenter
+                width: tagText.implicitWidth + Style.space(10)
+                height: tagText.implicitHeight + Style.space(3)
+                radius: height / 2
+                color: "transparent"
+                border.width: 1
+                border.color: Qt.rgba(root.muted.r, root.muted.g, root.muted.b, 0.6)
+
+                Text {
+                  id: tagText
+                  anchors.centerIn: parent
+                  text: routeTag.label
+                  textFormat: Text.PlainText
+                  color: root.muted
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                  font.bold: true
+                  font.letterSpacing: 1.2
+                }
+              }
             }
 
             Text {
