@@ -185,6 +185,9 @@ Item {
   property var cpuHistory: []
   property var memoryHistory: []
   property var gpuHistory: []
+  // VRAM is only read while the panel is open, so this history covers the
+  // time someone has been looking, not the full two minutes.
+  property var gpuVramHistory: []
   property var networkDownHistory: []
   property var networkUpHistory: []
 
@@ -550,7 +553,12 @@ Item {
     path: root.gpuVramUsedPath
     watchChanges: false
     printErrors: false
-    onLoaded: root.gpuVramUsed = Model.parseByteCount(text())
+    onLoaded: {
+      root.gpuVramUsed = Model.parseByteCount(text())
+      if (root.gpuVramUsed >= 0 && root.gpuVramTotal > 0) {
+        root.gpuVramHistory = root.appendHistory(root.gpuVramHistory, Date.now(), Math.min(100, root.gpuVramUsed * 100 / root.gpuVramTotal))
+      }
+    }
     onLoadFailed: root.gpuVramUsed = -1
   }
 

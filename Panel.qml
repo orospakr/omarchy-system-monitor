@@ -55,12 +55,102 @@ Panel {
   readonly property real temperatureFloor: 30
   readonly property real temperatureCeiling: 100
 
-  // Keyboard/mouse cursor over the action row — the panel's only actionable
-  // controls. Visuals derive from `hasCursor`, never from containsMouse, so
-  // one highlight shows at a time no matter which input moved it.
+  // Keyboard/mouse cursor over the dashboard's actionable controls: the
+  // drill-down tiles, then the action row. Visuals derive from `hasCursor`,
+  // never from containsMouse, so one highlight shows at a time no matter
+  // which input moved it.
   property bool cursorActive: false
   property int selectedIndex: 0
-  readonly property int actionCount: 2
+  readonly property var cursorTargets: {
+    var targets = ["cpu", "memory"]
+    if (hasGpuUsage) targets.push("gpu")
+    if (hasGpuVram) targets.push("vram")
+    targets.push("barMode", "btop")
+    return targets
+  }
+  readonly property int actionCount: cursorTargets.length
+  readonly property string cursorKey: cursorActive ? (cursorTargets[selectedIndex] || "") : ""
+
+  function pointCursorAt(key) {
+    var index = cursorTargets.indexOf(key)
+    if (index < 0) return
+    cursorActive = true
+    selectedIndex = index
+  }
+
+  // ---- Navigation stack ----
+  // The dashboard is page 0 and every drill-down pushes a route that slides
+  // in over it. navRoutes is the truth bindings read; navModel mirrors it for
+  // the page Repeater, so pushing one page never rebuilds the ones below.
+  // navPosition trails navDepth through the slide, which keeps a popped page
+  // drawn while it leaves; it is dropped from navModel once it has.
+  property var navRoutes: []
+  readonly property int navDepth: navRoutes.length
+  readonly property string currentRoute: navDepth > 0 ? navRoutes[navDepth - 1] : ""
+  property real navPosition: 0
+  property bool navInstant: false
+  // Set as each move starts, so the animation never sees it change mid-run:
+  // pushes take a little longer than pops (entrances outlast exits).
+  property int navDuration: 200
+  property real detailContentHeight: 0
+
+  Behavior on navPosition {
+    enabled: !root.navInstant
+    NumberAnimation {
+      duration: Style.duration(root.navDuration)
+      easing.type: Easing.Bezier
+      easing.bezierCurve: Style.easeOut
+    }
+  }
+
+  onNavPositionChanged: if (navPosition === navDepth) trimNavPages()
+
+  ListModel { id: navModel }
+
+  function trimNavPages() {
+    while (navModel.count > navDepth) navModel.remove(navModel.count - 1)
+  }
+
+  function pushRoute(route) {
+    trimNavPages()
+    navModel.append({ route: route })
+    navRoutes = navRoutes.concat([route])
+    navDuration = 200
+    navPosition = navDepth
+  }
+
+  function popRoute() {
+    if (navDepth === 0) return
+    navRoutes = navRoutes.slice(0, navDepth - 1)
+    navDuration = 150
+    navPosition = navDepth
+  }
+
+  function resetNav() {
+    navInstant = true
+    navRoutes = []
+    navPosition = 0
+    trimNavPages()
+    navInstant = false
+  }
+
+  // Page offset along the reading direction, in page widths: 0 on screen,
+  // 1 waiting to slide in, negative already covered by a deeper page. Covered
+  // pages drift a third of the way and fade, so the new page reads as coming
+  // in on top rather than shoving the old one away.
+  function pageOffset(index) {
+    return index - navPosition
+  }
+
+  function pageX(index, width) {
+    var offset = pageOffset(index)
+    var distance = offset >= 0 ? offset * width : offset * width * 0.3
+    return I18n.rightToLeft ? -distance : distance
+  }
+
+  function pageOpacity(index) {
+    return Math.max(0, 1 - Math.abs(pageOffset(index)))
+  }
 
   function percent(value) {
     return isFinite(value) && value >= 0 ? Math.round(value) + "%" : "—"
@@ -482,8 +572,97 @@ Panel {
   }
 
   function activateCursor() {
-    if (selectedIndex === 0) cycleBarMode()
-    else launchBtop()
+    var key = cursorTargets[selectedIndex] || ""
+    if (key === "barMode") cycleBarMode()
+    else if (key === "btop") launchBtop()
+    else if (key !== "") pushRoute(key)
+  }
+
+  // ---- Drill-down pages ----
+
+  function routeTitle(route) {
+    if (route === "cpu") return "CPU"
+    if (route === "memory") return "Memory"
+    if (route === "gpu") return "GPU"
+    if (route === "vram") return "VRAM"
+    return ""
+  }
+
+  function routeValue(route) {
+    if (route === "cpu") return percent(metrics.cpuPercent)
+    if (route === "memory") return percent(metrics.memoryPercent)
+    if (route === "gpu") return percent(metrics.gpuPercent)
+    if (route === "vram") return percent(gpuVramPercent())
+    return ""
+  }
+
+  function routeAlarming(route) {
+    var value = route === "cpu" ? metrics.cpuPercent
+      : route === "memory" ? metrics.memoryPercent
+      : route === "gpu" ? metrics.gpuPercent
+      : route === "vram" ? gpuVramPercent()
+      : -1
+    return value >= criticalThreshold
+  }
+
+  function routeSummary(route) {
+    if (route === "cpu") {
+      var threads = metrics.perCore.length > 0 ? metrics.perCore.length + " threads · " : ""
+      return threads + "load " + loadText()
+    }
+    if (route === "memory") {
+      var memory = formatPair(metrics.memoryUsed, metrics.memoryTotal)
+      return metrics.swapTotal > 0 ? memory + " · swap " + formatPair(metrics.swapUsed, metrics.swapTotal) : memory
+    }
+    if (route === "gpu") return hasGpuTemperature ? gpuTemperatureText() + (hasGpuVram ? " · " + gpuVramDetail() + " VRAM" : "") : ""
+    if (route === "vram") return gpuVramDetail()
+    return ""
+  }
+
+  function routeHistory(route) {
+    if (route === "cpu") return metrics.cpuHistory
+    if (route === "memory") return metrics.memoryHistory
+    if (route === "gpu") return metrics.gpuHistory
+    if (route === "vram") return metrics.gpuVramHistory
+    return []
+  }
+
+  function routeListHeading(route) {
+    if (route === "cpu") return "BY CPU · 100% = ONE THREAD"
+    if (route === "memory") return "BY RESIDENT MEMORY"
+    if (route === "gpu") return "BY GPU · BUSIEST ENGINE"
+    if (route === "vram") return "BY RESIDENT VRAM"
+    return ""
+  }
+
+  function processValue(route, row) {
+    if (route === "memory") return row.rss
+    if (route === "gpu") return row.gpu
+    if (route === "vram") return row.vram
+    return row.cpu
+  }
+
+  function processValueText(route, row) {
+    if (route === "memory" || route === "vram") return formatBytes(processValue(route, row))
+    var value = processValue(route, row)
+    if (!isFinite(value) || value < 0) return "—"
+    // One decimal below 10% so a quiet list is not a column of "0%".
+    return (value < 10 ? value.toFixed(1) : String(Math.round(value))) + "%"
+  }
+
+  function processDetailText(route, row) {
+    var parts = ["pid " + row.pid]
+    if (row.kernel) parts.push("kernel")
+    // The share is the busiest engine's; name it when that isn't graphics.
+    if (route === "gpu" && row.engine && row.engine !== "gfx") parts.push(row.engine)
+    return parts.join(" · ")
+  }
+
+  function processEmptyText(route) {
+    if (!procs.measured || procs.rowsMode !== route) return "Measuring…"
+    if (route === "gpu") return "No process is using the GPU"
+    if (route === "vram") return "No process holds VRAM"
+    return "Nothing to show"
   }
 
   function ensureCursorVisible(item) {
@@ -508,6 +687,7 @@ Panel {
     if (opened) {
       cursorActive = false
       selectedIndex = 0
+      resetNav()
       metrics.sample()
       Qt.callLater(function() { keyCatcher.forceActiveFocus() })
     }
@@ -519,6 +699,14 @@ Panel {
     panelOpen: root.opened
   }
 
+  // Samples only while a drill-down page is the one on screen.
+  Processes {
+    id: procs
+    mode: root.opened ? root.currentRoute : ""
+    intervalMs: metrics.openRefreshMs
+    rowLimit: 12
+  }
+
   IpcHandler {
     target: root.ipcTarget
     function open(): void { root.open() }
@@ -526,7 +714,19 @@ Panel {
     function show(): void { root.open() }
     function hide(): void { root.close() }
     function toggle(): void { root.toggle() }
-    function refresh(): string { metrics.sample(); return "ok" }
+    function refresh(): string { metrics.sample(); procs.sample(); return "ok" }
+    // Open straight onto a drill-down: cpu, memory, gpu or vram.
+    function drill(route: string): string {
+      var target = String(route || "").toLowerCase()
+      if (["cpu", "memory", "gpu", "vram"].indexOf(target) < 0) return "unknown route"
+      if (!root.opened) root.open()
+      Qt.callLater(function() {
+        root.resetNav()
+        root.pushRoute(target)
+      })
+      return "ok"
+    }
+    function back(): void { root.popRoute() }
   }
 
   function barPressed(buttonCode) {
@@ -574,653 +774,716 @@ Panel {
     // the added CapacityRow entries (one per auto-discovered disk), platform
     // sensor rows, thermal and RPM charts, and the fans section aren't
     // clipped.
-    contentHeight: panel.fittedContentHeight(panelColumn.implicitHeight, Style.space(600 + metrics.extraFilesystems.length * 40 + (metrics.hasPlatformSensors ? metrics.platformSensors.length * 40 + (metrics.fanMode === "custom" ? 400 : 300) : 0)))
+    // The card follows whichever page is on top; KeyboardPanel animates the
+    // height change, so a push grows or shrinks the card as the page slides.
+    contentHeight: root.navDepth > 0
+      ? panel.fittedContentHeight(root.detailContentHeight, Style.space(640))
+      : panel.fittedContentHeight(panelColumn.implicitHeight, Style.space(600 + metrics.extraFilesystems.length * 40 + (metrics.hasPlatformSensors ? metrics.platformSensors.length * 40 + (metrics.fanMode === "custom" ? 400 : 300) : 0)))
 
     PanelKeyCatcher {
       id: keyCatcher
       anchors.fill: parent
-      onCloseRequested: root.close()
+      // Escape walks back up the stack before it closes the panel.
+      onCloseRequested: root.navDepth > 0 ? root.popRoute() : root.close()
       onTabRequested: function(direction) { root.switchPanel(direction) }
       onMoveRequested: function(dx, dy) {
+        if (root.navDepth > 0) {
+          if (dx < 0) root.popRoute()
+          return
+        }
         if (!root.cursorActive) { root.cursorActive = true; return }
         root.moveCursor(dx !== 0 ? dx : dy)
       }
-      onActivateRequested: if (root.cursorActive) root.activateCursor()
+      onActivateRequested: if (root.navDepth === 0 && root.cursorActive) root.activateCursor()
       onTextKey: function(text) {
-        if (text === "r" || text === "R") metrics.sample()
+        if (text === "r" || text === "R") { metrics.sample(); procs.sample() }
         else if (text === "b" || text === "B") root.launchBtop()
+        else if (text === "\b") root.popRoute()
       }
 
-      ScrollView {
-        id: scrollArea
+      Item {
+        id: pager
         anchors.fill: parent
         clip: true
-        ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
-        ScrollBar.vertical.policy: panelColumn.implicitHeight > height ? ScrollBar.AsNeeded : ScrollBar.AlwaysOff
 
-        Binding {
-          target: scrollArea.contentItem
-          property: "interactive"
-          value: panelColumn.implicitHeight > scrollArea.height
-        }
+        // ---------- Page 0: dashboard ----------
+        Item {
+          id: dashboardPage
+          width: pager.width
+          height: pager.height
+          x: root.pageX(0, pager.width)
+          opacity: root.pageOpacity(0)
+          visible: opacity > 0
+          enabled: root.navDepth === 0
 
-        Column {
-          id: panelColumn
-          width: scrollArea.availableWidth
-          spacing: Style.space(9)
+          ScrollView {
+            id: scrollArea
+            anchors.fill: parent
+            clip: true
+            ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+            ScrollBar.vertical.policy: panelColumn.implicitHeight > height ? ScrollBar.AsNeeded : ScrollBar.AlwaysOff
 
-          // ---------- Hero: host · uptime and load ----------
-          PanelHero {
-            width: parent.width
-            title: metrics.hostname !== "" ? metrics.hostname : "System Monitor"
-            meta: "Up " + root.formatUptime(metrics.uptimeSeconds) + " · Load " + root.loadText()
-            foreground: root.foreground
-            fontFamily: root.fontFamily
-
-            iconComponent: Component {
-              Text {
-                text: root.heroGlyph
-                color: root.foreground
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.display
-              }
+            Binding {
+              target: scrollArea.contentItem
+              property: "interactive"
+              value: panelColumn.implicitHeight > scrollArea.height
             }
 
-            trailingControl: Component {
-              PanelActionButton {
-                iconText: "󰑐"
-                tooltipText: "Refresh (R)"
-                foreground: root.foreground
-                hoverColor: root.accent
-                fontFamily: root.fontFamily
-                onClicked: metrics.sample()
-              }
-            }
-          }
-
-          PanelSeparator { foreground: root.foreground }
-
-          // ---------- Headline metrics ----------
-          Row {
-            width: parent.width
-            spacing: Style.space(8)
-
-            StatTile {
-              width: (parent.width - parent.spacing * 2) / 3
-              title: "CPU"
-              value: root.percent(metrics.cpuPercent)
-              detail: metrics.perCore.length > 0 ? metrics.perCore.length + " threads" : "—"
-              meter: metrics.cpuPercent
-              meterColor: root.levelColor(metrics.cpuPercent, root.warningThreshold, root.criticalThreshold)
-              alarming: metrics.cpuPercent >= root.criticalThreshold
-            }
-
-            StatTile {
-              width: (parent.width - parent.spacing * 2) / 3
-              title: "MEMORY"
-              value: root.percent(metrics.memoryPercent)
-              detail: root.formatPair(metrics.memoryUsed, metrics.memoryTotal)
-              meter: metrics.memoryPercent
-              meterColor: root.levelColor(metrics.memoryPercent, root.warningThreshold, root.criticalThreshold)
-              alarming: metrics.memoryPercent >= root.criticalThreshold
-            }
-
-            StatTile {
-              width: (parent.width - parent.spacing * 2) / 3
-              title: root.thermalTileTitle()
-              value: root.thermalTileValue()
-              detail: root.thermalTileDetail()
-              meter: root.thermalTileMeter()
-              meterColor: root.thermalTileMeterColor()
-              alarming: root.thermalTileAlarming()
-            }
-          }
-
-          // ---------- GPU ----------
-          // Hidden outright when no card publishes utilisation, so machines
-          // without one keep the original three-tile layout.
-          Row {
-            width: parent.width
-            spacing: Style.space(8)
-            visible: root.hasGpu
-
-            StatTile {
-              visible: root.hasGpuUsage
-              width: root.gpuTileWidth(parent.width, parent.spacing)
-              title: "GPU"
-              value: root.percent(metrics.gpuPercent)
-              detail: root.hasGpuVram ? root.formatBytes(metrics.gpuVramTotal) + " VRAM" : "—"
-              meter: metrics.gpuPercent
-              meterColor: root.levelColor(metrics.gpuPercent, root.warningThreshold, root.criticalThreshold)
-              alarming: metrics.gpuPercent >= root.criticalThreshold
-            }
-
-            StatTile {
-              visible: root.hasGpuTemperature
-              width: root.gpuTileWidth(parent.width, parent.spacing)
-              title: "GPU TEMP"
-              value: root.gpuTemperatureText()
-              detail: root.gpuTemperatureDetail()
-              meter: root.gpuTemperatureMeter()
-              meterColor: root.levelColor(metrics.gpuTemperature, 85, 95)
-              alarming: metrics.gpuTemperature >= 95
-            }
-
-            StatTile {
-              visible: root.hasGpuVram
-              width: root.gpuTileWidth(parent.width, parent.spacing)
-              title: "VRAM"
-              value: root.percent(root.gpuVramPercent())
-              detail: root.gpuVramDetail()
-              meter: root.gpuVramPercent()
-              meterColor: root.levelColor(root.gpuVramPercent(), root.warningThreshold, root.criticalThreshold)
-              alarming: root.gpuVramPercent() >= root.criticalThreshold
-            }
-          }
-
-          // ---------- Platform sensors (Apple Silicon) ----------
-          // Asahi machines have no package sensor, but the SMC publishes
-          // labelled peripheral temperatures and power rails. Default list
-          // is the useful few; "show all" reveals the rest.
-          Column {
-            width: parent.width
-            spacing: Style.space(6)
-            visible: metrics.hasPlatformSensors
-
-            SectionHeading {
-              title: "SENSORS"
-              value: root.sensorSummaryText()
-            }
-
-            // Thermal headline over time — the same value the HEAT tile
-            // carries (heatpipe watts here, package temperature elsewhere),
-            // peak-scaled like the network chart.
-            Item {
-              width: parent.width
-              height: Style.space(54)
-              visible: metrics.thermalHistory.length > 1
-
-              Sparkline {
-                anchors.fill: parent
-                points: metrics.thermalHistory
-                lineColor: root.accent
-                fillColor: Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.16)
-                gridColor: root.chartGrid
-                fixedMaximum: Math.max(metrics.thermalPeak, 0.001)
-              }
-
-              Text {
-                anchors.left: parent.left
-                anchors.top: parent.top
-                text: metrics.thermalHeadline >= 0
-                  ? metrics.thermalHeadline.toFixed(1) + " " + metrics.thermalHeadlineUnit
-                  : ""
-                textFormat: Text.PlainText
-                color: root.foreground
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.caption
-                font.bold: true
-              }
-
-              Text {
-                anchors.right: parent.right
-                anchors.top: parent.top
-                text: metrics.thermalPeak > 0
-                  ? "peak " + (metrics.thermalPeak >= 100
-                      ? Math.round(metrics.thermalPeak)
-                      : metrics.thermalPeak.toFixed(1)) + " " + metrics.thermalHeadlineUnit
-                  : ""
-                textFormat: Text.PlainText
-                color: root.muted
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.caption
-              }
-            }
-
-            Repeater {
-              model: root.visiblePlatformSensors()
-
-              SensorRow {
-                required property var modelData
-                label: modelData.label
-                value: root.sensorValueText(modelData)
-                meter: modelData.kind === "temp" ? root.temperatureBandMeter(modelData.value) : -1
-                meterColor: root.levelColor(modelData.value, 85, 95)
-              }
-            }
-
-            Button {
-              visible: root.hiddenPlatformSensorCount() > 0 || root.showAllPlatformSensors
-              width: parent.width
-              text: root.showAllPlatformSensors
-                ? "Show fewer sensors"
-                : ("Show all sensors · " + root.hiddenPlatformSensorCount() + " more")
-              foreground: root.foreground
-              accent: root.accent
-              fontFamily: root.fontFamily
-              fontSize: Style.font.caption
-              onClicked: root.showAllPlatformSensors = !root.showAllPlatformSensors
-            }
-          }
-
-          // ---------- Fans (Apple Silicon) ----------
-          // Macs Fan Control-style: live RPMs plus the preset selector.
-          // Auto hands the fans back to the SMC's own curve; the others
-          // run in the asahi-fand daemon following heatpipe power.
-          // Hidden without the SMC hwmon device.
-          Column {
-            width: parent.width
-            spacing: Style.space(6)
-            visible: metrics.hasPlatformSensors
-
-            SectionHeading {
-              title: "FANS"
-              value: root.fansSummaryText()
-            }
-
-            Repeater {
-              model: metrics.fans
-
-              FanRow {
-                required property var modelData
-                label: modelData.label
-                rpmText: root.fanRpmText(modelData)
-                rangeText: (isFinite(modelData.min) && isFinite(modelData.max)
-                  ? Math.round(modelData.min) + "–" + Math.round(modelData.max) + " RPM" : "")
-                manual: metrics.fansManual
-              }
-            }
-
-            Text {
-              visible: metrics.fanCtlError !== ""
-              width: parent.width
-              text: metrics.fanCtlError
-              textFormat: Text.PlainText
-              color: root.urgent
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.caption
-              wrapMode: Text.WordWrap
-            }
-
-            // Helper missing: sensors keep working, control just isn't
-            // possible. Point at the README rather than a dead button.
-            Text {
-              visible: !metrics.fanCtlAvailable
-              width: parent.width
-              text: "Fan control requires the asahi-fanctl helper (see README)"
-              textFormat: Text.PlainText
-              color: root.muted
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.caption
-              wrapMode: Text.WordWrap
-            }
-
-            // Control locked (module parameter off): one click unlocks it.
-            Button {
-              visible: metrics.fanCtlAvailable && !metrics.fanControlUnlocked
-              width: parent.width
-              text: "Enable manual control"
-              foreground: root.foreground
-              accent: root.accent
-              fontFamily: root.fontFamily
-              fontSize: Style.font.bodySmall
-              onClicked: metrics.enableFanControl()
-            }
-
-            // Presets, deliberately far apart so they feel different:
-            // Auto (SMC), Quiet (minimum idle, capped), Boost (audible
-            // floor, full by 14 W), Full, Custom. One row.
-            ButtonGroup {
-              width: parent.width
-              visible: metrics.fanCtlAvailable
-              foreground: root.foreground
-              accent: root.accent
-              fontFamily: root.fontFamily
-              fontSize: Style.font.caption
-              options: [
-                { value: "auto", label: "Auto" },
-                { value: "quiet", label: "Quiet" },
-                { value: "boost", label: "Boost" },
-                { value: "full", label: "Full" },
-                { value: "custom", label: "Custom" }
-              ]
-              value: metrics.fanMode
-              onChanged: function(selected) { metrics.runFanctl(["mode", selected]) }
-            }
-
-            // Custom curve: RPM scales from rpm min to max as heatpipe power
-            // crosses the watt window; the floor is an always-at-least RPM.
             Column {
-              id: curveEditor
-              width: parent.width
-              spacing: Style.space(4)
-              visible: metrics.fanMode === "custom"
+              id: panelColumn
+              width: scrollArea.availableWidth
+              spacing: Style.space(9)
 
+              // ---------- Hero: host · uptime and load ----------
+              PanelHero {
+                width: parent.width
+                title: metrics.hostname !== "" ? metrics.hostname : "System Monitor"
+                meta: "Up " + root.formatUptime(metrics.uptimeSeconds) + " · Load " + root.loadText()
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+
+                iconComponent: Component {
+                  Text {
+                    text: root.heroGlyph
+                    color: root.foreground
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.display
+                  }
+                }
+
+                trailingControl: Component {
+                  PanelActionButton {
+                    iconText: "󰑐"
+                    tooltipText: "Refresh (R)"
+                    foreground: root.foreground
+                    hoverColor: root.accent
+                    fontFamily: root.fontFamily
+                    onClicked: metrics.sample()
+                  }
+                }
+              }
+
+              PanelSeparator { foreground: root.foreground }
+
+              // ---------- Headline metrics ----------
               Row {
+                width: parent.width
                 spacing: Style.space(8)
 
-                NumberField {
-                  id: loWField
-                  label: "Low W"
-                  from: 0
-                  to: 60
-                  stepSize: 1
-                  value: Math.round(metrics.fanCurveLoW)
-                  foreground: root.foreground
-                  accent: root.accent
-                  fontFamily: root.fontFamily
+                StatTile {
+                  width: (parent.width - parent.spacing * 2) / 3
+                  title: "CPU"
+                  route: "cpu"
+                  value: root.percent(metrics.cpuPercent)
+                  detail: metrics.perCore.length > 0 ? metrics.perCore.length + " threads" : "—"
+                  meter: metrics.cpuPercent
+                  meterColor: root.levelColor(metrics.cpuPercent, root.warningThreshold, root.criticalThreshold)
+                  alarming: metrics.cpuPercent >= root.criticalThreshold
                 }
 
-                NumberField {
-                  id: hiWField
-                  label: "High W"
-                  from: 1
-                  to: 100
-                  stepSize: 1
-                  value: Math.round(metrics.fanCurveHiW)
-                  foreground: root.foreground
-                  accent: root.accent
-                  fontFamily: root.fontFamily
+                StatTile {
+                  width: (parent.width - parent.spacing * 2) / 3
+                  title: "MEMORY"
+                  route: "memory"
+                  value: root.percent(metrics.memoryPercent)
+                  detail: root.formatPair(metrics.memoryUsed, metrics.memoryTotal)
+                  meter: metrics.memoryPercent
+                  meterColor: root.levelColor(metrics.memoryPercent, root.warningThreshold, root.criticalThreshold)
+                  alarming: metrics.memoryPercent >= root.criticalThreshold
                 }
 
-                NumberField {
-                  id: floorField
-                  label: "Floor RPM"
-                  from: 0
-                  to: 6400
-                  stepSize: 50
-                  value: Math.round(metrics.fanCurveFloorRpm)
-                  foreground: root.foreground
-                  accent: root.accent
-                  fontFamily: root.fontFamily
+                StatTile {
+                  width: (parent.width - parent.spacing * 2) / 3
+                  title: root.thermalTileTitle()
+                  value: root.thermalTileValue()
+                  detail: root.thermalTileDetail()
+                  meter: root.thermalTileMeter()
+                  meterColor: root.thermalTileMeterColor()
+                  alarming: root.thermalTileAlarming()
                 }
               }
 
+              // ---------- GPU ----------
+              // Hidden outright when no card publishes utilisation, so machines
+              // without one keep the original three-tile layout.
               Row {
+                width: parent.width
                 spacing: Style.space(8)
+                visible: root.hasGpu
 
-                NumberField {
-                  id: rpmMinField
-                  label: "Min RPM"
-                  from: 1200
-                  to: 6400
-                  stepSize: 50
-                  value: Math.round(metrics.fanCurveRpmMin)
-                  foreground: root.foreground
-                  accent: root.accent
-                  fontFamily: root.fontFamily
+                StatTile {
+                  visible: root.hasGpuUsage
+                  width: root.gpuTileWidth(parent.width, parent.spacing)
+                  title: "GPU"
+                  route: "gpu"
+                  value: root.percent(metrics.gpuPercent)
+                  detail: root.hasGpuVram ? root.formatBytes(metrics.gpuVramTotal) + " VRAM" : "—"
+                  meter: metrics.gpuPercent
+                  meterColor: root.levelColor(metrics.gpuPercent, root.warningThreshold, root.criticalThreshold)
+                  alarming: metrics.gpuPercent >= root.criticalThreshold
                 }
 
-                NumberField {
-                  id: rpmMaxField
-                  label: "Max RPM"
-                  from: 1200
-                  to: 6400
-                  stepSize: 50
-                  value: Math.round(metrics.fanCurveRpmMax)
-                  foreground: root.foreground
-                  accent: root.accent
-                  fontFamily: root.fontFamily
+                StatTile {
+                  visible: root.hasGpuTemperature
+                  width: root.gpuTileWidth(parent.width, parent.spacing)
+                  title: "GPU TEMP"
+                  value: root.gpuTemperatureText()
+                  detail: root.gpuTemperatureDetail()
+                  meter: root.gpuTemperatureMeter()
+                  meterColor: root.levelColor(metrics.gpuTemperature, 85, 95)
+                  alarming: metrics.gpuTemperature >= 95
                 }
 
-                Button {
-                  anchors.verticalCenter: parent.verticalCenter
-                  text: "Apply"
-                  foreground: root.foreground
-                  accent: root.accent
-                  fontFamily: root.fontFamily
-                  fontSize: Style.font.bodySmall
-                  onClicked: root.applyFanCurve()
+                StatTile {
+                  visible: root.hasGpuVram
+                  width: root.gpuTileWidth(parent.width, parent.spacing)
+                  title: "VRAM"
+                  route: "vram"
+                  value: root.percent(root.gpuVramPercent())
+                  detail: root.gpuVramDetail()
+                  meter: root.gpuVramPercent()
+                  meterColor: root.levelColor(root.gpuVramPercent(), root.warningThreshold, root.criticalThreshold)
+                  alarming: root.gpuVramPercent() >= root.criticalThreshold
                 }
               }
-            }
-          }
 
-          PanelSeparator { foreground: root.foreground }
+              // ---------- Platform sensors (Apple Silicon) ----------
+              // Asahi machines have no package sensor, but the SMC publishes
+              // labelled peripheral temperatures and power rails. Default list
+              // is the useful few; "show all" reveals the rest.
+              Column {
+                width: parent.width
+                spacing: Style.space(6)
+                visible: metrics.hasPlatformSensors
 
-          // ---------- CPU and memory history ----------
-          Column {
-            width: parent.width
-            spacing: Style.space(6)
+                SectionHeading {
+                  title: "SENSORS"
+                  value: root.sensorSummaryText()
+                }
 
-            SectionHeading {
-              title: root.hasGpuUsage ? "CPU, MEMORY & GPU" : "CPU & MEMORY"
-              value: "2 MIN"
-            }
+                // Thermal headline over time — the same value the HEAT tile
+                // carries (heatpipe watts here, package temperature elsewhere),
+                // peak-scaled like the network chart.
+                Item {
+                  width: parent.width
+                  height: Style.space(54)
+                  visible: metrics.thermalHistory.length > 1
 
-            Item {
-              width: parent.width
-              height: Style.space(70)
-
-              Sparkline {
-                anchors.fill: parent
-                points: metrics.cpuHistory
-                lineColor: root.accent
-                fillColor: Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.16)
-                gridColor: root.chartGrid
-                gridLevels: [0.25, 0.5, 0.75]
-                fixedMaximum: 100
-              }
-
-              Sparkline {
-                anchors.fill: parent
-                points: metrics.memoryHistory
-                lineColor: root.secondary
-                fillColor: "transparent"
-                dashed: true
-                lineWidth: 1.2
-                fixedMaximum: 100
-              }
-
-              Sparkline {
-                anchors.fill: parent
-                visible: root.hasGpuUsage
-                points: metrics.gpuHistory
-                lineColor: root.warningColor
-                fillColor: "transparent"
-                lineWidth: 1.2
-                fixedMaximum: 100
-              }
-
-              // The scale is pinned at 100%, so say so — otherwise an idle
-              // machine just looks like an empty box.
-              Text {
-                anchors.left: parent.left
-                anchors.top: parent.top
-                text: "100%"
-                color: root.muted
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.caption
-              }
-
-              Row {
-                anchors.top: parent.top
-                anchors.right: parent.right
-                spacing: Style.space(8)
-                LegendDot { colorValue: root.accent; label: "CPU" }
-                LegendDot { colorValue: root.secondary; label: "RAM" }
-                LegendDot { visible: root.hasGpuUsage; colorValue: root.warningColor; label: "GPU" }
-              }
-            }
-          }
-
-          PanelSeparator { foreground: root.foreground }
-
-          // ---------- Per-thread load ----------
-          Column {
-            width: parent.width
-            spacing: Style.space(6)
-            visible: metrics.perCore.length > 0
-
-            SectionHeading {
-              title: "CORES"
-              value: metrics.perCore.length + " threads · peak " + root.percent(metrics.coreMaximum)
-            }
-
-            Row {
-              id: coreStrip
-              width: parent.width
-              height: Style.space(18)
-              spacing: Style.space(3)
-
-              readonly property real cellWidth: metrics.perCore.length > 0
-                ? (width - spacing * (metrics.perCore.length - 1)) / metrics.perCore.length
-                : 0
-              // Numbers only survive down to about four characters; past that
-              // the tint carries the reading on its own.
-              readonly property bool showValues: cellWidth >= Style.space(30)
-
-              Repeater {
-                model: metrics.perCore
-
-                Rectangle {
-                  id: coreCell
-                  required property var modelData
-
-                  readonly property real load: Math.max(0, Math.min(100, modelData.percent)) / 100
-
-                  width: coreStrip.cellWidth
-                  height: coreStrip.height
-                  radius: Style.cornerRadius
-                  color: root.trackColor
-
-                  // Heat, not a bar: a 5%-loaded core drawn as a bar is a 1px
-                  // sliver that reads as a rendering artifact, while a tint
-                  // stays legible across the whole range.
-                  Rectangle {
+                  Sparkline {
                     anchors.fill: parent
-                    radius: parent.radius
-                    color: root.levelColor(coreCell.modelData.percent, root.warningThreshold, root.criticalThreshold)
-                    opacity: 0.12 + 0.68 * coreCell.load
+                    points: metrics.thermalHistory
+                    lineColor: root.accent
+                    fillColor: Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.16)
+                    gridColor: root.chartGrid
+                    fixedMaximum: Math.max(metrics.thermalPeak, 0.001)
                   }
 
                   Text {
-                    anchors.centerIn: parent
-                    visible: coreStrip.showValues
-                    text: root.percent(coreCell.modelData.percent)
+                    anchors.left: parent.left
+                    anchors.top: parent.top
+                    text: metrics.thermalHeadline >= 0
+                      ? metrics.thermalHeadline.toFixed(1) + " " + metrics.thermalHeadlineUnit
+                      : ""
+                    textFormat: Text.PlainText
                     color: root.foreground
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.caption
+                    font.bold: true
+                  }
+
+                  Text {
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    text: metrics.thermalPeak > 0
+                      ? "peak " + (metrics.thermalPeak >= 100
+                          ? Math.round(metrics.thermalPeak)
+                          : metrics.thermalPeak.toFixed(1)) + " " + metrics.thermalHeadlineUnit
+                      : ""
+                    textFormat: Text.PlainText
+                    color: root.muted
                     font.family: root.fontFamily
                     font.pixelSize: Style.font.caption
                   }
                 }
-              }
-            }
-          }
 
-          PanelSeparator { foreground: root.foreground }
+                Repeater {
+                  model: root.visiblePlatformSensors()
 
-          // ---------- Throughput ----------
-          Column {
-            width: parent.width
-            spacing: Style.space(8)
+                  SensorRow {
+                    required property var modelData
+                    label: modelData.label
+                    value: root.sensorValueText(modelData)
+                    meter: modelData.kind === "temp" ? root.temperatureBandMeter(modelData.value) : -1
+                    meterColor: root.levelColor(modelData.value, 85, 95)
+                  }
+                }
 
-            ActivityColumn {
-              width: parent.width
-              title: metrics.activeInterface !== "" ? "NET · " + metrics.activeInterface : "NET"
-              downValue: metrics.networkDownBps
-              upValue: metrics.networkUpBps
-              downPoints: metrics.networkDownHistory
-              upPoints: metrics.networkUpHistory
-              peak: metrics.networkPeak
-            }
-
-            // Disk gets a single readout line. Its history is the least
-            // watched thing in the panel, and dropping the plot buys the
-            // network chart the full width.
-            Item {
-              width: parent.width
-              implicitHeight: Math.max(diskName.implicitHeight, diskRates.implicitHeight)
-
-              PanelSectionHeader {
-                id: diskName
-                text: root.diskLabelText()
-                foreground: root.foreground
-                fontFamily: root.fontFamily
-                elide: Text.ElideRight
-                anchors.left: parent.left
-                anchors.right: diskRates.left
-                anchors.rightMargin: Style.space(8)
-                anchors.verticalCenter: parent.verticalCenter
+                Button {
+                  visible: root.hiddenPlatformSensorCount() > 0 || root.showAllPlatformSensors
+                  width: parent.width
+                  text: root.showAllPlatformSensors
+                    ? "Show fewer sensors"
+                    : ("Show all sensors · " + root.hiddenPlatformSensorCount() + " more")
+                  foreground: root.foreground
+                  accent: root.accent
+                  fontFamily: root.fontFamily
+                  fontSize: Style.font.caption
+                  onClicked: root.showAllPlatformSensors = !root.showAllPlatformSensors
+                }
               }
 
+              // ---------- Fans (Apple Silicon) ----------
+              // Macs Fan Control-style: live RPMs plus the preset selector.
+              // Auto hands the fans back to the SMC's own curve; the others
+              // run in the asahi-fand daemon following heatpipe power.
+              // Hidden without the SMC hwmon device.
+              Column {
+                width: parent.width
+                spacing: Style.space(6)
+                visible: metrics.hasPlatformSensors
+
+                SectionHeading {
+                  title: "FANS"
+                  value: root.fansSummaryText()
+                }
+
+                Repeater {
+                  model: metrics.fans
+
+                  FanRow {
+                    required property var modelData
+                    label: modelData.label
+                    rpmText: root.fanRpmText(modelData)
+                    rangeText: (isFinite(modelData.min) && isFinite(modelData.max)
+                      ? Math.round(modelData.min) + "–" + Math.round(modelData.max) + " RPM" : "")
+                    manual: metrics.fansManual
+                  }
+                }
+
+                Text {
+                  visible: metrics.fanCtlError !== ""
+                  width: parent.width
+                  text: metrics.fanCtlError
+                  textFormat: Text.PlainText
+                  color: root.urgent
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                  wrapMode: Text.WordWrap
+                }
+
+                // Helper missing: sensors keep working, control just isn't
+                // possible. Point at the README rather than a dead button.
+                Text {
+                  visible: !metrics.fanCtlAvailable
+                  width: parent.width
+                  text: "Fan control requires the asahi-fanctl helper (see README)"
+                  textFormat: Text.PlainText
+                  color: root.muted
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                  wrapMode: Text.WordWrap
+                }
+
+                // Control locked (module parameter off): one click unlocks it.
+                Button {
+                  visible: metrics.fanCtlAvailable && !metrics.fanControlUnlocked
+                  width: parent.width
+                  text: "Enable manual control"
+                  foreground: root.foreground
+                  accent: root.accent
+                  fontFamily: root.fontFamily
+                  fontSize: Style.font.bodySmall
+                  onClicked: metrics.enableFanControl()
+                }
+
+                // Presets, deliberately far apart so they feel different:
+                // Auto (SMC), Quiet (minimum idle, capped), Boost (audible
+                // floor, full by 14 W), Full, Custom. One row.
+                ButtonGroup {
+                  width: parent.width
+                  visible: metrics.fanCtlAvailable
+                  foreground: root.foreground
+                  accent: root.accent
+                  fontFamily: root.fontFamily
+                  fontSize: Style.font.caption
+                  options: [
+                    { value: "auto", label: "Auto" },
+                    { value: "quiet", label: "Quiet" },
+                    { value: "boost", label: "Boost" },
+                    { value: "full", label: "Full" },
+                    { value: "custom", label: "Custom" }
+                  ]
+                  value: metrics.fanMode
+                  onChanged: function(selected) { metrics.runFanctl(["mode", selected]) }
+                }
+
+                // Custom curve: RPM scales from rpm min to max as heatpipe power
+                // crosses the watt window; the floor is an always-at-least RPM.
+                Column {
+                  id: curveEditor
+                  width: parent.width
+                  spacing: Style.space(4)
+                  visible: metrics.fanMode === "custom"
+
+                  Row {
+                    spacing: Style.space(8)
+
+                    NumberField {
+                      id: loWField
+                      label: "Low W"
+                      from: 0
+                      to: 60
+                      stepSize: 1
+                      value: Math.round(metrics.fanCurveLoW)
+                      foreground: root.foreground
+                      accent: root.accent
+                      fontFamily: root.fontFamily
+                    }
+
+                    NumberField {
+                      id: hiWField
+                      label: "High W"
+                      from: 1
+                      to: 100
+                      stepSize: 1
+                      value: Math.round(metrics.fanCurveHiW)
+                      foreground: root.foreground
+                      accent: root.accent
+                      fontFamily: root.fontFamily
+                    }
+
+                    NumberField {
+                      id: floorField
+                      label: "Floor RPM"
+                      from: 0
+                      to: 6400
+                      stepSize: 50
+                      value: Math.round(metrics.fanCurveFloorRpm)
+                      foreground: root.foreground
+                      accent: root.accent
+                      fontFamily: root.fontFamily
+                    }
+                  }
+
+                  Row {
+                    spacing: Style.space(8)
+
+                    NumberField {
+                      id: rpmMinField
+                      label: "Min RPM"
+                      from: 1200
+                      to: 6400
+                      stepSize: 50
+                      value: Math.round(metrics.fanCurveRpmMin)
+                      foreground: root.foreground
+                      accent: root.accent
+                      fontFamily: root.fontFamily
+                    }
+
+                    NumberField {
+                      id: rpmMaxField
+                      label: "Max RPM"
+                      from: 1200
+                      to: 6400
+                      stepSize: 50
+                      value: Math.round(metrics.fanCurveRpmMax)
+                      foreground: root.foreground
+                      accent: root.accent
+                      fontFamily: root.fontFamily
+                    }
+
+                    Button {
+                      anchors.verticalCenter: parent.verticalCenter
+                      text: "Apply"
+                      foreground: root.foreground
+                      accent: root.accent
+                      fontFamily: root.fontFamily
+                      fontSize: Style.font.bodySmall
+                      onClicked: root.applyFanCurve()
+                    }
+                  }
+                }
+              }
+
+              PanelSeparator { foreground: root.foreground }
+
+              // ---------- CPU and memory history ----------
+              Column {
+                width: parent.width
+                spacing: Style.space(6)
+
+                SectionHeading {
+                  title: root.hasGpuUsage ? "CPU, MEMORY & GPU" : "CPU & MEMORY"
+                  value: "2 MIN"
+                }
+
+                Item {
+                  width: parent.width
+                  height: Style.space(70)
+
+                  Sparkline {
+                    anchors.fill: parent
+                    points: metrics.cpuHistory
+                    lineColor: root.accent
+                    fillColor: Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.16)
+                    gridColor: root.chartGrid
+                    gridLevels: [0.25, 0.5, 0.75]
+                    fixedMaximum: 100
+                  }
+
+                  Sparkline {
+                    anchors.fill: parent
+                    points: metrics.memoryHistory
+                    lineColor: root.secondary
+                    fillColor: "transparent"
+                    dashed: true
+                    lineWidth: 1.2
+                    fixedMaximum: 100
+                  }
+
+                  Sparkline {
+                    anchors.fill: parent
+                    visible: root.hasGpuUsage
+                    points: metrics.gpuHistory
+                    lineColor: root.warningColor
+                    fillColor: "transparent"
+                    lineWidth: 1.2
+                    fixedMaximum: 100
+                  }
+
+                  // The scale is pinned at 100%, so say so — otherwise an idle
+                  // machine just looks like an empty box.
+                  Text {
+                    anchors.left: parent.left
+                    anchors.top: parent.top
+                    text: "100%"
+                    color: root.muted
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.caption
+                  }
+
+                  Row {
+                    anchors.top: parent.top
+                    anchors.right: parent.right
+                    spacing: Style.space(8)
+                    LegendDot { colorValue: root.accent; label: "CPU" }
+                    LegendDot { colorValue: root.secondary; label: "RAM" }
+                    LegendDot { visible: root.hasGpuUsage; colorValue: root.warningColor; label: "GPU" }
+                  }
+                }
+              }
+
+              PanelSeparator { foreground: root.foreground }
+
+              // ---------- Per-thread load ----------
+              Column {
+                width: parent.width
+                spacing: Style.space(6)
+                visible: metrics.perCore.length > 0
+
+                SectionHeading {
+                  title: "CORES"
+                  value: metrics.perCore.length + " threads · peak " + root.percent(metrics.coreMaximum)
+                }
+
+                Row {
+                  id: coreStrip
+                  width: parent.width
+                  height: Style.space(18)
+                  spacing: Style.space(3)
+
+                  readonly property real cellWidth: metrics.perCore.length > 0
+                    ? (width - spacing * (metrics.perCore.length - 1)) / metrics.perCore.length
+                    : 0
+                  // Numbers only survive down to about four characters; past that
+                  // the tint carries the reading on its own.
+                  readonly property bool showValues: cellWidth >= Style.space(30)
+
+                  Repeater {
+                    model: metrics.perCore
+
+                    Rectangle {
+                      id: coreCell
+                      required property var modelData
+
+                      readonly property real load: Math.max(0, Math.min(100, modelData.percent)) / 100
+
+                      width: coreStrip.cellWidth
+                      height: coreStrip.height
+                      radius: Style.cornerRadius
+                      color: root.trackColor
+
+                      // Heat, not a bar: a 5%-loaded core drawn as a bar is a 1px
+                      // sliver that reads as a rendering artifact, while a tint
+                      // stays legible across the whole range.
+                      Rectangle {
+                        anchors.fill: parent
+                        radius: parent.radius
+                        color: root.levelColor(coreCell.modelData.percent, root.warningThreshold, root.criticalThreshold)
+                        opacity: 0.12 + 0.68 * coreCell.load
+                      }
+
+                      Text {
+                        anchors.centerIn: parent
+                        visible: coreStrip.showValues
+                        text: root.percent(coreCell.modelData.percent)
+                        color: root.foreground
+                        font.family: root.fontFamily
+                        font.pixelSize: Style.font.caption
+                      }
+                    }
+                  }
+                }
+              }
+
+              PanelSeparator { foreground: root.foreground }
+
+              // ---------- Throughput ----------
+              Column {
+                width: parent.width
+                spacing: Style.space(8)
+
+                ActivityColumn {
+                  width: parent.width
+                  title: metrics.activeInterface !== "" ? "NET · " + metrics.activeInterface : "NET"
+                  downValue: metrics.networkDownBps
+                  upValue: metrics.networkUpBps
+                  downPoints: metrics.networkDownHistory
+                  upPoints: metrics.networkUpHistory
+                  peak: metrics.networkPeak
+                }
+
+                // Disk gets a single readout line. Its history is the least
+                // watched thing in the panel, and dropping the plot buys the
+                // network chart the full width.
+                Item {
+                  width: parent.width
+                  implicitHeight: Math.max(diskName.implicitHeight, diskRates.implicitHeight)
+
+                  PanelSectionHeader {
+                    id: diskName
+                    text: root.diskLabelText()
+                    foreground: root.foreground
+                    fontFamily: root.fontFamily
+                    elide: Text.ElideRight
+                    anchors.left: parent.left
+                    anchors.right: diskRates.left
+                    anchors.rightMargin: Style.space(8)
+                    anchors.verticalCenter: parent.verticalCenter
+                  }
+
+                  Row {
+                    id: diskRates
+                    spacing: Style.space(14)
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+
+                    RateLabel {
+                      glyph: "W"
+                      glyphColor: root.accent
+                      value: metrics.diskWriteBps
+                    }
+
+                    RateLabel {
+                      glyph: "R"
+                      glyphColor: root.secondary
+                      value: metrics.diskReadBps
+                    }
+                  }
+                }
+              }
+
+              PanelSeparator { foreground: root.foreground }
+
+              // ---------- Capacity ----------
+              Column {
+                width: parent.width
+                spacing: Style.space(6)
+
+                SectionHeading { title: "CAPACITY" }
+
+                CapacityRow {
+                  label: "Root filesystem"
+                  value: root.formatPair(metrics.filesystemUsed, metrics.filesystemTotal)
+                  percentValue: metrics.filesystemPercent
+                }
+
+                CapacityRow {
+                  visible: metrics.swapTotal > 0
+                  label: "Swap"
+                  value: root.formatPair(metrics.swapUsed, metrics.swapTotal)
+                  percentValue: metrics.swapPercent
+                }
+
+                Repeater {
+                  model: metrics.extraFilesystems
+
+                  CapacityRow {
+                    required property var modelData
+                    label: root.mountLabel(modelData.mount)
+                    value: root.formatPair(modelData.used, modelData.total)
+                    percentValue: modelData.percent
+                  }
+                }
+              }
+
+              PanelSeparator { foreground: root.foreground }
+
+              // ---------- Actions ----------
               Row {
-                id: diskRates
-                spacing: Style.space(14)
-                anchors.right: parent.right
-                anchors.verticalCenter: parent.verticalCenter
+                width: parent.width
+                spacing: Style.space(8)
 
-                RateLabel {
-                  glyph: "W"
-                  glyphColor: root.accent
-                  value: metrics.diskWriteBps
+                ActionButton {
+                  width: (parent.width - parent.spacing) / 2
+                  cursorKey: "barMode"
+                  iconText: "󰑖"
+                  text: "Bar · " + root.modeLabel()
+                  tooltipText: "Cycle bar display — also right-click the widget"
+                  onClicked: root.cycleBarMode()
                 }
 
-                RateLabel {
-                  glyph: "R"
-                  glyphColor: root.secondary
-                  value: metrics.diskReadBps
+                ActionButton {
+                  width: (parent.width - parent.spacing) / 2
+                  cursorKey: "btop"
+                  iconText: "󰆍"
+                  text: "Open btop"
+                  tooltipText: "Open btop (B)"
+                  onClicked: root.launchBtop()
                 }
               }
             }
           }
+        }
 
-          PanelSeparator { foreground: root.foreground }
+        // ---------- Pages 1…n: drill-downs ----------
+        Repeater {
+          model: navModel
 
-          // ---------- Capacity ----------
-          Column {
-            width: parent.width
-            spacing: Style.space(6)
+          Item {
+            id: page
+            required property int index
+            required property string route
 
-            SectionHeading { title: "CAPACITY" }
+            width: pager.width
+            height: pager.height
+            x: root.pageX(index + 1, pager.width)
+            opacity: root.pageOpacity(index + 1)
+            visible: opacity > 0
+            enabled: index === root.navDepth - 1
 
-            CapacityRow {
-              label: "Root filesystem"
-              value: root.formatPair(metrics.filesystemUsed, metrics.filesystemTotal)
-              percentValue: metrics.filesystemPercent
+            // The top page reports its height so the card can fit it.
+            Binding {
+              target: root
+              property: "detailContentHeight"
+              value: detail.implicitHeight
+              when: page.index === root.navDepth - 1
             }
 
-            CapacityRow {
-              visible: metrics.swapTotal > 0
-              label: "Swap"
-              value: root.formatPair(metrics.swapUsed, metrics.swapTotal)
-              percentValue: metrics.swapPercent
-            }
-
-            Repeater {
-              model: metrics.extraFilesystems
-
-              CapacityRow {
-                required property var modelData
-                label: root.mountLabel(modelData.mount)
-                value: root.formatPair(modelData.used, modelData.total)
-                percentValue: modelData.percent
-              }
-            }
-          }
-
-          PanelSeparator { foreground: root.foreground }
-
-          // ---------- Actions ----------
-          Row {
-            width: parent.width
-            spacing: Style.space(8)
-
-            ActionButton {
-              width: (parent.width - parent.spacing) / 2
-              index: 0
-              iconText: "󰑖"
-              text: "Bar · " + root.modeLabel()
-              tooltipText: "Cycle bar display — also right-click the widget"
-              onClicked: root.cycleBarMode()
-            }
-
-            ActionButton {
-              width: (parent.width - parent.spacing) / 2
-              index: 1
-              iconText: "󰆍"
-              text: "Open btop"
-              tooltipText: "Open btop (B)"
-              onClicked: root.launchBtop()
+            DetailPage {
+              id: detail
+              anchors.fill: parent
+              route: page.route
             }
           }
         }
@@ -1288,19 +1551,48 @@ Panel {
     }
   }
 
+  // A tile with a `route` is a door: it takes the cursor and hover like a
+  // button, wears a chevron, and pushes its page when clicked.
   component StatTile: BorderSurface {
     id: tile
     property string title: ""
+    property string route: ""
     property string value: "—"
     property string detail: ""
     property real meter: -1
     property color meterColor: root.accent
     property bool alarming: false
 
+    readonly property bool clickable: route !== ""
+    readonly property bool hot: clickable && (tileMouse.containsMouse || root.cursorKey === route)
+
     height: Style.space(80)
     radius: Style.cornerRadius
-    color: Style.normalFillFor(root.foreground, root.accent)
-    borderSpec: Border.controlSpec("normal", root.foreground, root.accent)
+    color: tileMouse.pressed ? Style.pressedFillFor(root.foreground, root.accent)
+      : hot ? Style.hoverFillFor(root.foreground, root.accent)
+      : Style.normalFillFor(root.foreground, root.accent)
+    borderSpec: Border.controlSpec(hot ? "hover-cursor" : "normal", root.foreground, root.accent)
+
+    MouseArea {
+      id: tileMouse
+      anchors.fill: parent
+      enabled: tile.clickable
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onContainsMouseChanged: if (containsMouse) root.pointCursorAt(tile.route)
+      onClicked: root.pushRoute(tile.route)
+    }
+
+    Text {
+      visible: tile.clickable
+      anchors.right: parent.right
+      anchors.top: parent.top
+      anchors.margins: Style.space(7)
+      text: I18n.rightToLeft ? "\u{F0141}" : "\u{F0142}"
+      color: tile.hot ? root.foreground : root.muted
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.bodySmall
+    }
 
     Column {
       anchors.left: parent.left
@@ -1592,21 +1884,266 @@ Panel {
     }
   }
 
+  // One drill-down: a back button over the metric's live reading and its
+  // two-minute history, then the processes that account for it.
+  component DetailPage: Item {
+    id: detailPage
+    property string route: ""
+
+    // Rows belong to the route that sampled them, so a page sliding away
+    // keeps its own list while the next route's scan is still out.
+    readonly property var listRows: procs.rowsMode === route ? procs.rows : []
+    readonly property real listMaximum: listRows.length > 0
+      ? Math.max(0.000001, Number(root.processValue(route, listRows[0])))
+      : 1
+    readonly property bool gpuRoute: route === "gpu" || route === "vram"
+
+    implicitHeight: detailColumn.implicitHeight
+
+    ScrollView {
+      id: detailScroll
+      anchors.fill: parent
+      clip: true
+      ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+      ScrollBar.vertical.policy: detailColumn.implicitHeight > height ? ScrollBar.AsNeeded : ScrollBar.AlwaysOff
+
+      Binding {
+        target: detailScroll.contentItem
+        property: "interactive"
+        value: detailColumn.implicitHeight > detailScroll.height
+      }
+
+      Column {
+        id: detailColumn
+        width: detailScroll.availableWidth
+        spacing: Style.space(9)
+
+        Item {
+          width: parent.width
+          implicitHeight: Math.max(backButton.implicitHeight, headerText.implicitHeight, headerValue.implicitHeight)
+
+          PanelActionButton {
+            id: backButton
+            anchors.left: parent.left
+            anchors.verticalCenter: parent.verticalCenter
+            iconText: I18n.rightToLeft ? "\u{F0142}" : "\u{F0141}"
+            tooltipText: "Back (Esc)"
+            foreground: root.foreground
+            hoverColor: root.accent
+            fontFamily: root.fontFamily
+            onClicked: root.popRoute()
+          }
+
+          Column {
+            id: headerText
+            anchors.left: backButton.right
+            anchors.leftMargin: Style.space(8)
+            anchors.right: headerValue.left
+            anchors.rightMargin: Style.space(8)
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: Style.space(1)
+
+            Text {
+              width: parent.width
+              text: root.routeTitle(detailPage.route)
+              textFormat: Text.PlainText
+              color: root.foreground
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.subtitle
+              font.bold: true
+              elide: Text.ElideRight
+            }
+
+            Text {
+              width: parent.width
+              visible: text !== ""
+              text: root.routeSummary(detailPage.route)
+              textFormat: Text.PlainText
+              color: root.muted
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              elide: Text.ElideRight
+            }
+          }
+
+          Text {
+            id: headerValue
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            text: root.routeValue(detailPage.route)
+            textFormat: Text.PlainText
+            color: root.routeAlarming(detailPage.route) ? root.urgent : root.foreground
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.title
+            font.bold: true
+          }
+        }
+
+        PanelSeparator { foreground: root.foreground }
+
+        Item {
+          width: parent.width
+          height: Style.space(56)
+
+          Sparkline {
+            anchors.fill: parent
+            points: root.routeHistory(detailPage.route)
+            lineColor: root.accent
+            fillColor: Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.16)
+            gridColor: root.chartGrid
+            gridLevels: [0.25, 0.5, 0.75]
+            fixedMaximum: 100
+          }
+
+          Text {
+            anchors.left: parent.left
+            anchors.top: parent.top
+            text: "100%"
+            color: root.muted
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.caption
+          }
+
+          Text {
+            anchors.right: parent.right
+            anchors.top: parent.top
+            text: "2 MIN"
+            color: root.muted
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.caption
+            font.bold: true
+          }
+        }
+
+        PanelSeparator { foreground: root.foreground }
+
+        SectionHeading {
+          title: "PROCESSES"
+          value: root.routeListHeading(detailPage.route)
+        }
+
+        Column {
+          width: parent.width
+          spacing: Style.space(7)
+          visible: detailPage.listRows.length > 0
+
+          Repeater {
+            model: detailPage.listRows
+
+            ProcessRow {
+              required property var modelData
+              name: modelData.name !== "" ? (modelData.kernel ? "[" + modelData.name + "]" : modelData.name) : "pid " + modelData.pid
+              detail: root.processDetailText(detailPage.route, modelData)
+              value: root.processValueText(detailPage.route, modelData)
+              fraction: Number(root.processValue(detailPage.route, modelData)) / detailPage.listMaximum
+              // A thread pinned flat out is the thing worth spotting.
+              hot: detailPage.route === "cpu" && modelData.cpu >= 95
+            }
+          }
+        }
+
+        Text {
+          visible: detailPage.listRows.length === 0
+          width: parent.width
+          text: root.processEmptyText(detailPage.route)
+          textFormat: Text.PlainText
+          color: root.muted
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.bodySmall
+        }
+
+        Text {
+          visible: detailPage.gpuRoute
+          width: parent.width
+          text: "Only processes you own are visible."
+          textFormat: Text.PlainText
+          color: root.muted
+          opacity: 0.7
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+          wrapMode: Text.WordWrap
+        }
+      }
+    }
+  }
+
+  // Name and pid on the left, the reading on the right, and a bar scaled to
+  // the heaviest row so the list reads as a ranking at a glance.
+  component ProcessRow: Column {
+    id: processRow
+    property string name: ""
+    property string detail: ""
+    property string value: "—"
+    property real fraction: 0
+    property bool hot: false
+
+    width: parent ? parent.width : 0
+    spacing: Style.space(3)
+
+    Item {
+      width: parent.width
+      implicitHeight: Math.max(processName.implicitHeight, processReading.implicitHeight)
+
+      Text {
+        id: processName
+        anchors.left: parent.left
+        anchors.verticalCenter: parent.verticalCenter
+        width: Math.min(implicitWidth, parent.width - processReading.width - processDetail.implicitWidth - Style.space(16))
+        text: processRow.name
+        // Process names are whatever the process chose to call itself.
+        textFormat: Text.PlainText
+        color: root.foreground
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.bodySmall
+        elide: Text.ElideRight
+      }
+
+      Text {
+        id: processDetail
+        anchors.left: processName.right
+        anchors.leftMargin: Style.space(6)
+        anchors.baseline: processName.baseline
+        text: processRow.detail
+        textFormat: Text.PlainText
+        color: root.muted
+        opacity: 0.7
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+      }
+
+      Text {
+        id: processReading
+        anchors.right: parent.right
+        anchors.verticalCenter: parent.verticalCenter
+        text: processRow.value
+        textFormat: Text.PlainText
+        color: processRow.hot ? root.warningColor : root.foreground
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.bodySmall
+        font.bold: true
+      }
+    }
+
+    Meter {
+      width: parent.width
+      value: Math.max(0, Math.min(1, processRow.fraction)) * 100
+      fillColor: processRow.hot ? root.warningColor : root.accent
+    }
+  }
+
   component ActionButton: Button {
     id: actionButton
-    property int index: -1
+    property string cursorKey: ""
 
     bordered: true
     foreground: root.foreground
     fontFamily: root.fontFamily
     fontSize: Style.font.bodySmall
     iconSize: Style.font.icon
-    hasCursor: root.cursorActive && root.selectedIndex === actionButton.index
+    hasCursor: root.cursorKey === actionButton.cursorKey
     onHasCursorChanged: if (hasCursor) root.ensureCursorVisible(actionButton)
     onHovered: function(isHovered) {
-      if (!isHovered) return
-      root.cursorActive = true
-      root.selectedIndex = actionButton.index
+      if (isHovered) root.pointCursorAt(actionButton.cursorKey)
     }
   }
 }

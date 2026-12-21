@@ -2,6 +2,19 @@
 
 All notable changes to this project will be documented in this file.
 
+## 1.6.0 - 2026-12-21 (orospakr fork)
+
+- The CPU, Memory, GPU and VRAM tiles open a drill-down page that slides in
+  over the dashboard: the metric's live reading and history, then the top 12
+  processes behind it (CPU as a share of one thread, resident memory, busiest
+  GPU engine, resident VRAM). `Esc`, `←` or `Backspace` goes back
+- Process lists are sampled only while their page is on screen, at the open
+  refresh interval: one `cat` of `/proc/*/stat`, plus the DRM `fdinfo` of GPU
+  file descriptors on the GPU and VRAM pages
+- IPC `drill <cpu|memory|gpu|vram>` opens a page directly; `back` pops it
+- The dashboard cursor now covers the drill-down tiles as well as the action
+  row
+
 ## 1.5.3 - 2026-10-13
 
 - Fix unreadable dashboard text with a transparent bar over a light wallpaper

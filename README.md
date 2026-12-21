@@ -1,12 +1,20 @@
 # System Monitor for Omarchy
 
 [![Omarchy 4.0+](https://img.shields.io/badge/Omarchy-4.0%2B-c6aa75?style=flat-square)](https://omarchy.org/manual/shell-plugins/)
-[![Validate](https://img.shields.io/github/actions/workflow/status/Harshith292002/omarchy-system-monitor/validate.yml?branch=main&style=flat-square&label=validate)](https://github.com/Harshith292002/omarchy-system-monitor/actions/workflows/validate.yml)
+[![Validate](https://img.shields.io/github/actions/workflow/status/orospakr/omarchy-system-monitor/validate.yml?branch=main&style=flat-square&label=validate)](https://github.com/orospakr/omarchy-system-monitor/actions/workflows/validate.yml)
 [![MIT License](https://img.shields.io/badge/license-MIT-6aa6b2?style=flat-square)](LICENSE)
 
 A low-overhead dashboard for the Omarchy bar. System Monitor reads Linux
 metrics directly from `/proc` and `/sys`, so it stays responsive without a
 background daemon or telemetry service.
+
+> [!NOTE]
+> This is [orospakr](https://github.com/orospakr)'s fork of
+> [Harshith292002/omarchy-system-monitor](https://github.com/Harshith292002/omarchy-system-monitor).
+> It adds [drill-down pages](#drill-down-pages): click the CPU, Memory, GPU,
+> or VRAM tile to see the processes behind the number. The plugin id is
+> unchanged (`harshith.system-monitor`), so it replaces an installed copy of
+> the original in place.
 
 ![System Monitor dashboard preview](preview.png)
 
@@ -16,6 +24,8 @@ background daemon or telemetry service.
 
 - Adaptive bar widget that can show CPU, memory, GPU, or both
 - Expandable dashboard for CPU, RAM, temperature, load, and uptime
+- Drill-down pages: the CPU, Memory, GPU, and VRAM tiles slide in a page
+  listing the processes behind each number
 - Platform sensor section on Apple Silicon (Asahi): every labelled SMC
   temperature and power rail, since no SoC die sensor exists there
 - Fan control on Apple Silicon (optional, via the `asahi-fanctl` helper):
@@ -35,12 +45,54 @@ background daemon or telemetry service.
   <img src="docs/screenshots/system-monitor-panel.png" alt="System Monitor panel with CPU, memory, temperature, network, disk throughput, and a capacity section listing the root filesystem, swap, and an auto-discovered boot partition" width="485">
 </p>
 
+## Drill-down pages
+
+The CPU, Memory, GPU, and VRAM tiles carry a `›`. Click one (or move the
+cursor onto it with the arrow keys and press `Enter`) and its page slides in
+over the dashboard: the live reading, its two-minute history, and the twelve
+processes that account for it. The back button, `Esc`, `←` or `Backspace`
+slides back.
+
+<p align="center">
+  <img src="docs/screenshots/drilldown-tiles.png" alt="The dashboard's tile rows: CPU, Memory, GPU and VRAM tiles each show a chevron marking them as clickable; the temperature tiles do not" width="459">
+</p>
+
+<table>
+  <tr>
+    <td><img src="docs/screenshots/drilldown-cpu.png" alt="CPU page: overall load, two-minute history, and the busiest processes as a share of one thread" width="380"></td>
+    <td><img src="docs/screenshots/drilldown-memory.png" alt="Memory page: used and swap totals, history, and the processes with the most resident memory" width="380"></td>
+  </tr>
+  <tr>
+    <td valign="top"><img src="docs/screenshots/drilldown-gpu.png" alt="GPU page: card load, temperature and VRAM, history, and the processes keeping the GPU busy" width="380"></td>
+    <td valign="top"><img src="docs/screenshots/drilldown-vram.png" alt="VRAM page: VRAM in use, history, and the processes holding the most of it" width="380"></td>
+  </tr>
+</table>
+
+| Page | Ranked by |
+| --- | --- |
+| CPU | CPU time since the last sample as a share of one thread, the way `top` counts it, so a process pinning a core reads 100% whatever the core count. A thread at 95% or more is drawn in the warning color. |
+| Memory | Resident memory (RSS) |
+| GPU | The process's busiest GPU engine over the last sample, so video decode counts as well as graphics |
+| VRAM | Resident VRAM |
+
+Kernel threads are shown in brackets. The GPU and VRAM pages read DRM
+`fdinfo`, which the kernel only shows for processes you own; that covers
+the compositor and your apps. Per-process GPU shares are measured over the
+sample interval while the card's own figure is instantaneous, so the two
+need not add up.
+
+Process lists cost nothing until a page is on screen. While one is, the
+panel takes one snapshot per open-refresh interval (2 s by default): a single
+read of every `/proc/<pid>/stat` for CPU and memory, plus the `fdinfo` of
+GPU file descriptors on the GPU and VRAM pages. Closing the page or the panel
+stops it.
+
 ## Install
 
 System Monitor requires Omarchy 4.0 or newer with shell plugin support.
 
 ```sh
-omarchy plugin add https://github.com/Harshith292002/omarchy-system-monitor.git --enable
+omarchy plugin add https://github.com/orospakr/omarchy-system-monitor.git --enable
 ```
 
 The shell normally picks up the plugin immediately. If the widget does not
@@ -57,8 +109,17 @@ omarchy restart shell
 | Left-click | Open or close the dashboard |
 | Right-click | Cycle `Adaptive` → `CPU` → `Memory` → `Both` → `Icon` (`GPU` is added to the cycle automatically when a card publishes a utilization counter) |
 | Middle-click | Open `btop` |
+| Click a tile with a `›` (CPU, Memory, GPU, VRAM) | Slide in that metric's page: its live reading, its two-minute history, and the processes behind it |
+| `Esc`, `←` or `Backspace` on a page | Back to the dashboard (`Esc` on the dashboard closes it) |
 | `R` while open | Refresh metrics now |
 | `B` while open | Open `btop` |
+
+Arrow keys move the cursor across the drill-down tiles and the action row;
+`Enter` opens the highlighted one. A keybind can open a page directly:
+
+```sh
+omarchy-shell harshith.system-monitor drill cpu   # or memory, gpu, vram
+```
 
 Adaptive mode displays whichever of CPU or memory is currently under more
 pressure. Warning and critical colors follow the active Omarchy theme.
@@ -75,6 +136,7 @@ pressure. Warning and critical colors follow the active Omarchy theme.
 | Platform sensors (Apple Silicon/Asahi) | `/sys/class/hwmon` (`macsmc_hwmon` labelled temps and power rails) |
 | GPU load, temperature, and VRAM | `/sys/class/drm/card*/device` (`gpu_busy_percent`, `hwmon`, `mem_info_vram_*`) |
 | Filesystem capacity | `df -P -k -l -T` |
+| Processes (drill-down pages only) | `/proc/<pid>/stat` for CPU (share of one thread, like `top`) and resident memory; DRM `fdinfo` of each GPU file descriptor for per-process GPU engine time and resident VRAM |
 
 Temperature is shown when a supported package sensor is available. Apple
 Silicon Macs on Asahi have none — the SoC's die temperatures live in the PMU,
@@ -199,7 +261,8 @@ packages or files outside Omarchy's plugin configuration.
 ## Dependencies and privacy
 
 There are no third-party packages or services to install. The plugin uses
-`bash` and `df`, which are part of a standard Omarchy installation. `btop` is
+`bash` and `df`, plus `cat`, `find`, `xargs`, `grep` and `getconf` for the
+drill-down pages, all part of a standard Omarchy installation. `btop` is
 optional and is only launched when you request it.
 
 All monitoring stays on-device. The plugin does not use the network, write a
@@ -213,7 +276,7 @@ Validate the manifest and run the model tests from a checkout:
 
 ```sh
 omarchy plugin validate .
-node --test tests/model.test.js
+node --test tests/
 bash tests/discovery.test.sh
 ```
 

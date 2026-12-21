@@ -18,4 +18,4 @@ jobs:
       - name: Validate manifest JSON
         run: jq empty manifest.json
       - name: Run model tests
-        run: node --test tests/model.test.js
+        run: node --test tests/model.test.js tests/processes.test.js
