@@ -64,7 +64,7 @@ Panel {
   readonly property var cursorTargets: {
     var targets = ["cpu", "memory"]
     if (hasGpuUsage) targets.push("gpu")
-    if (hasGpuVram) targets.push("vram")
+    if (hasGpuMemory) targets.push("vram")
     targets.push("barMode", "btop")
     return targets
   }
@@ -322,9 +322,14 @@ Panel {
   // instead of a row of em dashes.
   readonly property bool hasGpuUsage: metrics.gpuPercent >= 0
   readonly property bool hasGpuTemperature: metrics.gpuTemperature >= 0
-  readonly property bool hasGpuVram: metrics.gpuVramTotal > 0 && metrics.gpuVramUsed >= 0
-  readonly property bool hasGpu: hasGpuUsage || hasGpuTemperature
-  readonly property int gpuTileCount: (hasGpuUsage ? 1 : 0) + (hasGpuTemperature ? 1 : 0) + (hasGpuVram ? 1 : 0)
+  // GPU memory comes in two flavours (see Model.gpuMemoryReading): a discrete
+  // card's own VRAM, or, on an integrated GPU, the share of system RAM the GPU
+  // holds. The tile, its page and the process list all follow the flavour.
+  readonly property var gpuMemory: metrics.gpuMemory
+  readonly property bool hasGpuMemory: gpuMemory.kind !== ""
+  readonly property bool gpuMemoryUnified: gpuMemory.kind === "unified"
+  readonly property bool hasGpu: hasGpuUsage || hasGpuTemperature || hasGpuMemory
+  readonly property int gpuTileCount: (hasGpuUsage ? 1 : 0) + (hasGpuTemperature ? 1 : 0) + (hasGpuMemory ? 1 : 0)
 
   function gpuTemperatureText() {
     return metrics.gpuTemperature >= 0 ? Math.round(metrics.gpuTemperature) + "°C" : "—"
@@ -429,14 +434,40 @@ Panel {
     return (rowWidth - spacing * (count - 1)) / count
   }
 
-  function gpuVramPercent() {
-    if (metrics.gpuVramTotal <= 0 || metrics.gpuVramUsed < 0) return -1
-    return Math.max(0, Math.min(100, metrics.gpuVramUsed * 100 / metrics.gpuVramTotal))
+  function gpuMemoryPercent() {
+    return hasGpuMemory ? gpuMemory.percent : -1
   }
 
-  function gpuVramDetail() {
-    if (metrics.gpuVramTotal <= 0 || metrics.gpuVramUsed < 0) return "—"
-    return formatPair(metrics.gpuVramUsed, metrics.gpuVramTotal)
+  // Used against VRAM on a discrete card, against all of RAM on a unified one.
+  function gpuMemoryDetail() {
+    return hasGpuMemory ? formatPair(gpuMemory.used, gpuMemory.capacity) : "—"
+  }
+
+  function gpuMemoryTitle() {
+    return gpuMemoryUnified ? "GPU MEM" : "VRAM"
+  }
+
+  // Colours follow the reading against the driver's cap, so a unified GPU
+  // warns as it nears the point where allocations fail, not as it nears 100%
+  // of RAM, which it can never reach.
+  function gpuMemoryColor() {
+    return levelColor(hasGpuMemory ? gpuMemory.pressure : -1, warningThreshold, criticalThreshold)
+  }
+
+  function gpuMemoryAlarming() {
+    return hasGpuMemory && gpuMemory.pressure >= criticalThreshold
+  }
+
+  function gpuMemorySummary() {
+    if (!hasGpuMemory) return "—"
+    var text = gpuMemoryDetail()
+    if (!gpuMemoryUnified) {
+      // Buffers the driver keeps in system RAM: a little is normal, a lot
+      // means VRAM ran out and the card is paging over the bus.
+      return gpuMemory.spill > 0 ? text + " · +" + formatBytes(gpuMemory.spill) + " in RAM" : text
+    }
+    if (gpuMemory.source === "fdinfo") return text + " · your processes"
+    return gpuMemory.limit > 0 ? text + " · cap " + formatBytes(gpuMemory.limit) : text
   }
 
   // nvme0n1 → nvme0, mmcblk0 → mmc0; sda and friends are already short.
@@ -532,7 +563,11 @@ Panel {
       var gpu = []
       if (hasGpuUsage) gpu.push("GPU " + percent(metrics.gpuPercent))
       if (hasGpuTemperature) gpu.push((hasGpuUsage ? "" : "GPU ") + gpuTemperatureText())
-      if (hasGpuVram) gpu.push("VRAM " + gpuVramDetail())
+      if (hasGpuMemory) {
+        gpu.push(gpuMemoryUnified
+          ? "GPU mem " + formatBytes(gpuMemory.used) + " (" + percent(gpuMemory.percent) + " of RAM)"
+          : "VRAM " + gpuMemoryDetail())
+      }
       lines.push(gpu.join(" · "))
     }
     if (metrics.fans.length > 0) {
@@ -584,7 +619,7 @@ Panel {
     if (route === "cpu") return "CPU"
     if (route === "memory") return "Memory"
     if (route === "gpu") return "GPU"
-    if (route === "vram") return "VRAM"
+    if (route === "vram") return gpuMemoryUnified ? "GPU Memory" : "VRAM"
     return ""
   }
 
@@ -592,7 +627,7 @@ Panel {
     if (route === "cpu") return percent(metrics.cpuPercent)
     if (route === "memory") return percent(metrics.memoryPercent)
     if (route === "gpu") return percent(metrics.gpuPercent)
-    if (route === "vram") return percent(gpuVramPercent())
+    if (route === "vram") return percent(gpuMemoryPercent())
     return ""
   }
 
@@ -600,8 +635,8 @@ Panel {
     var value = route === "cpu" ? metrics.cpuPercent
       : route === "memory" ? metrics.memoryPercent
       : route === "gpu" ? metrics.gpuPercent
-      : route === "vram" ? gpuVramPercent()
       : -1
+    if (route === "vram") return gpuMemoryAlarming()
     return value >= criticalThreshold
   }
 
@@ -614,8 +649,17 @@ Panel {
       var memory = formatPair(metrics.memoryUsed, metrics.memoryTotal)
       return metrics.swapTotal > 0 ? memory + " · swap " + formatPair(metrics.swapUsed, metrics.swapTotal) : memory
     }
-    if (route === "gpu") return hasGpuTemperature ? gpuTemperatureText() + (hasGpuVram ? " · " + gpuVramDetail() + " VRAM" : "") : ""
-    if (route === "vram") return gpuVramDetail()
+    if (route === "gpu") {
+      var parts = []
+      if (hasGpuTemperature) parts.push(gpuTemperatureText())
+      if (hasGpuMemory) {
+        parts.push(gpuMemoryUnified
+          ? formatBytes(gpuMemory.used) + " of shared RAM"
+          : gpuMemoryDetail() + " VRAM")
+      }
+      return parts.join(" · ")
+    }
+    if (route === "vram") return gpuMemorySummary()
     return ""
   }
 
@@ -623,7 +667,7 @@ Panel {
     if (route === "cpu") return metrics.cpuHistory
     if (route === "memory") return metrics.memoryHistory
     if (route === "gpu") return metrics.gpuHistory
-    if (route === "vram") return metrics.gpuVramHistory
+    if (route === "vram") return metrics.gpuMemoryHistory
     return []
   }
 
@@ -631,7 +675,10 @@ Panel {
     if (route === "cpu") return "BY CPU · 100% = ONE THREAD"
     if (route === "memory") return "BY RESIDENT MEMORY"
     if (route === "gpu") return "BY GPU · BUSIEST ENGINE"
-    if (route === "vram") return "BY RESIDENT VRAM"
+    if (route === "vram") {
+      if (!gpuMemoryUnified) return "BY RESIDENT VRAM"
+      return gpuMemory.source === "sysfs" ? "BY GPU MEMORY · VRAM + GTT" : "BY GPU MEMORY"
+    }
     return ""
   }
 
@@ -661,7 +708,7 @@ Panel {
   function processEmptyText(route) {
     if (!procs.measured || procs.rowsMode !== route) return "Measuring…"
     if (route === "gpu") return "No process is using the GPU"
-    if (route === "vram") return "No process holds VRAM"
+    if (route === "vram") return gpuMemoryUnified ? "No process holds GPU memory" : "No process holds VRAM"
     return "Nothing to show"
   }
 
@@ -705,6 +752,13 @@ Panel {
     mode: root.opened ? root.currentRoute : ""
     intervalMs: metrics.openRefreshMs
     rowLimit: 12
+    pdev: metrics.gpuPdev
+    // The regions that count as GPU memory for this card: its VRAM on a
+    // discrete card, carve-out plus borrowed RAM on an AMD APU, and every
+    // region the driver names where there are no device counters.
+    memoryRegions: !root.gpuMemoryUnified ? ["vram"]
+      : root.gpuMemory.source === "sysfs" ? ["vram", "gtt"]
+      : null
   }
 
   IpcHandler {
@@ -917,7 +971,9 @@ Panel {
                   title: "GPU"
                   route: "gpu"
                   value: root.percent(metrics.gpuPercent)
-                  detail: root.hasGpuVram ? root.formatBytes(metrics.gpuVramTotal) + " VRAM" : "—"
+                  detail: !root.hasGpuMemory ? "—"
+                    : root.gpuMemoryUnified ? "Shared memory"
+                    : root.formatBytes(root.gpuMemory.capacity) + " VRAM"
                   meter: metrics.gpuPercent
                   meterColor: root.levelColor(metrics.gpuPercent, root.warningThreshold, root.criticalThreshold)
                   alarming: metrics.gpuPercent >= root.criticalThreshold
@@ -935,15 +991,17 @@ Panel {
                 }
 
                 StatTile {
-                  visible: root.hasGpuVram
+                  visible: root.hasGpuMemory
                   width: root.gpuTileWidth(parent.width, parent.spacing)
-                  title: "VRAM"
+                  title: root.gpuMemoryTitle()
                   route: "vram"
-                  value: root.percent(root.gpuVramPercent())
-                  detail: root.gpuVramDetail()
-                  meter: root.gpuVramPercent()
-                  meterColor: root.levelColor(root.gpuVramPercent(), root.warningThreshold, root.criticalThreshold)
-                  alarming: root.gpuVramPercent() >= root.criticalThreshold
+                  value: root.percent(root.gpuMemoryPercent())
+                  detail: root.gpuMemoryDetail()
+                  meter: root.gpuMemoryPercent()
+                  // Where the driver's cap falls on a unified GPU's meter.
+                  meterMarker: root.hasGpuMemory ? root.gpuMemory.limitPercent : -1
+                  meterColor: root.gpuMemoryColor()
+                  alarming: root.gpuMemoryAlarming()
                 }
               }
 
@@ -1534,6 +1592,8 @@ Panel {
     property real value: -1
     property real maximum: 100
     property color fillColor: root.accent
+    // A tick at this value (-1 for none): a limit short of the maximum.
+    property real marker: -1
 
     height: Style.space(3)
     radius: height / 2
@@ -1549,6 +1609,16 @@ Panel {
         NumberAnimation { duration: 220; easing.type: Easing.OutCubic }
       }
     }
+
+    Rectangle {
+      visible: meter.marker > 0 && meter.marker < meter.maximum
+      width: Math.max(1, Style.space(2))
+      height: meter.height + Style.space(4)
+      radius: width / 2
+      anchors.verticalCenter: parent.verticalCenter
+      x: meter.width * Math.max(0, Math.min(1, meter.marker / meter.maximum)) - width / 2
+      color: root.muted
+    }
   }
 
   // A tile with a `route` is a door: it takes the cursor and hover like a
@@ -1560,6 +1630,7 @@ Panel {
     property string value: "—"
     property string detail: ""
     property real meter: -1
+    property real meterMarker: -1
     property color meterColor: root.accent
     property bool alarming: false
 
@@ -1634,6 +1705,7 @@ Panel {
       anchors.bottom: parent.bottom
       anchors.margins: Style.space(9)
       value: tile.meter
+      marker: tile.meterMarker
       fillColor: tile.meterColor
     }
   }

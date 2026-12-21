@@ -2,6 +2,7 @@ import QtQuick
 import Quickshell
 import Quickshell.Io
 import "Metrics.js" as Model
+import "Processes.js" as Procs
 
 Item {
   id: root
@@ -32,6 +33,11 @@ Item {
   property real gpuTemperature: -1
   property double gpuVramUsed: -1
   property double gpuVramTotal: -1
+  property double gpuGttUsed: -1
+  property double gpuGttTotal: -1
+  // Device-wide GPU memory added up from the card's clients' fdinfo, for
+  // unified GPUs whose driver publishes no counters (asahi, i915, xe).
+  property double gpuFdinfoMemory: -1
   property real networkDownBps: -1
   property real networkUpBps: -1
   property real diskReadBps: -1
@@ -47,6 +53,22 @@ Item {
   property string gpuTempPath: ""
   property string gpuVramUsedPath: ""
   property string gpuVramTotalPath: ""
+  property string gpuGttUsedPath: ""
+  property string gpuGttTotalPath: ""
+  // "discrete", "unified", or "" when there is no GPU worth showing.
+  property string gpuMemoryModel: ""
+  property string gpuPdev: ""
+  readonly property bool gpuMemoryFromFdinfo: gpuMemoryModel === "unified" && gpuVramUsedPath === ""
+  // See Model.gpuMemoryReading: what the GPU memory tile shows.
+  readonly property var gpuMemory: Model.gpuMemoryReading({
+    model: gpuMemoryModel,
+    vramUsed: gpuVramUsed,
+    vramTotal: gpuVramTotal,
+    gttUsed: gpuGttUsed,
+    gttTotal: gpuGttTotal,
+    fdinfoUsed: gpuFdinfoMemory,
+    memTotal: memoryTotal
+  })
   property var diskDevices: []
   property double lastSampleMs: 0
   property double lastFilesystemRefreshMs: 0
@@ -185,9 +207,10 @@ Item {
   property var cpuHistory: []
   property var memoryHistory: []
   property var gpuHistory: []
-  // VRAM is only read while the panel is open, so this history covers the
-  // time someone has been looking, not the full two minutes.
-  property var gpuVramHistory: []
+  // GPU memory is only read while the panel is open, so this history covers
+  // the time someone has been looking, not the full two minutes. It holds the
+  // tile's percentage: of VRAM on a discrete card, of all RAM on a unified one.
+  property var gpuMemoryHistory: []
   property var networkDownHistory: []
   property var networkUpHistory: []
 
@@ -265,6 +288,11 @@ Item {
     runFanctl(["enable"])
   }
 
+  function recordGpuMemory() {
+    var reading = gpuMemory
+    if (reading.percent >= 0) gpuMemoryHistory = appendHistory(gpuMemoryHistory, Date.now(), reading.percent)
+  }
+
   function sample() {
     statFile.reload()
     memoryFile.reload()
@@ -276,9 +304,12 @@ Item {
     if (cpuTempPath !== "") temperatureFile.reload()
     if (gpuBusyPath !== "") gpuBusyFile.reload()
     if (gpuTempPath !== "") gpuTemperatureFile.reload()
-    // VRAM only moves when the panel is open and a human is looking; polling
-    // it on the closed cadence buys nothing and costs two sysfs reads.
+    // GPU memory is only shown while the panel is open; polling it on the
+    // closed cadence buys nothing and costs sysfs reads or an fdinfo scan.
+    // GTT first: the history is recorded when the VRAM reading lands.
+    if (panelOpen && gpuGttUsedPath !== "") gpuGttUsedFile.reload()
     if (panelOpen && gpuVramUsedPath !== "") gpuVramUsedFile.reload()
+    if (panelOpen && gpuMemoryFromFdinfo && !gpuFdinfoProc.running) gpuFdinfoProc.running = true
     for (var i = 0; i < sensorFileViews.count; i++) {
       var sensorFile = sensorFileViews.objectAt(i)
       if (sensorFile) sensorFile.sample()
@@ -555,11 +586,42 @@ Item {
     printErrors: false
     onLoaded: {
       root.gpuVramUsed = Model.parseByteCount(text())
-      if (root.gpuVramUsed >= 0 && root.gpuVramTotal > 0) {
-        root.gpuVramHistory = root.appendHistory(root.gpuVramHistory, Date.now(), Math.min(100, root.gpuVramUsed * 100 / root.gpuVramTotal))
-      }
+      root.recordGpuMemory()
     }
     onLoadFailed: root.gpuVramUsed = -1
+  }
+
+  FileView {
+    id: gpuGttUsedFile
+    path: root.gpuGttUsedPath
+    watchChanges: false
+    printErrors: false
+    onLoaded: root.gpuGttUsed = Model.parseByteCount(text())
+    onLoadFailed: root.gpuGttUsed = -1
+  }
+
+  FileView {
+    id: gpuGttTotalFile
+    path: root.gpuGttTotalPath
+    watchChanges: false
+    printErrors: false
+    onLoaded: root.gpuGttTotal = Model.parseByteCount(text())
+    onLoadFailed: root.gpuGttTotal = -1
+  }
+
+  // One fdinfo read of every GPU client this user can see, summed for the
+  // discovered card. Only runs while the panel is open.
+  Process {
+    id: gpuFdinfoProc
+    command: ["sh", "-c", Procs.FDINFO_SCAN_SCRIPT]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        var clients = Procs.clientsForDevice(Procs.parseDrmClients(text), root.gpuPdev)
+        root.gpuFdinfoMemory = Procs.totalClientMemory(clients, null)
+        root.recordGpuMemory()
+      }
+    }
   }
 
   FileView {
@@ -664,6 +726,10 @@ Item {
         root.gpuTempPath = discovered.gpuTempPath
         root.gpuVramUsedPath = discovered.gpuVramUsedPath
         root.gpuVramTotalPath = discovered.gpuVramTotalPath
+        root.gpuGttUsedPath = discovered.gpuGttUsedPath
+        root.gpuGttTotalPath = discovered.gpuGttTotalPath
+        root.gpuMemoryModel = discovered.gpuMemoryModel
+        root.gpuPdev = discovered.gpuPdev
         root.diskDevices = discovered.devices
         root.diskSnapshot = null
         if (root.cpuTempPath !== "") temperatureFile.reload()
@@ -672,6 +738,8 @@ Item {
         // Total VRAM is fixed for the life of the card, so read it once here
         // rather than on every sample.
         if (root.gpuVramTotalPath !== "") gpuVramTotalFile.reload()
+        if (root.gpuGttTotalPath !== "") gpuGttTotalFile.reload()
+        if (root.gpuGttUsedPath !== "") gpuGttUsedFile.reload()
         if (root.gpuVramUsedPath !== "") gpuVramUsedFile.reload()
         diskFile.reload()
 

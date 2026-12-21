@@ -14,6 +14,11 @@ Item {
   property string mode: ""
   property int intervalMs: 2000
   property int rowLimit: 12
+  // The card the GPU pages are about (drm-pdev); "" keeps every card's clients.
+  property string pdev: ""
+  // Which fdinfo memory regions count as GPU memory; null means all of them.
+  // See Processes.js clientMemory.
+  property var memoryRegions: ["vram"]
 
   // For bindings only. Handlers and functions test `mode` itself: inside
   // onModeChanged these bindings may not have caught up with the new mode yet.
@@ -62,7 +67,8 @@ Item {
     var source = table.rows
 
     if (gpuScan) {
-      var summary = Procs.summarizeGpu(Procs.parseDrmClients(parts.fdinfo), gpuSnapshot, now)
+      var clients = Procs.clientsForDevice(Procs.parseDrmClients(parts.fdinfo), pdev)
+      var summary = Procs.summarizeGpu(clients, gpuSnapshot, now, memoryRegions)
       gpuSnapshot = summary.snapshot
       var names = ({})
       for (var i = 0; i < table.rows.length; i++) names[table.rows[i].pid] = table.rows[i]

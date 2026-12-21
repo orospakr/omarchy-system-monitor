@@ -75,10 +75,73 @@ test("discovery parser maps sensor probe output into runtime paths", () => {
     gpuTempPath: "",
     gpuVramUsedPath: "",
     gpuVramTotalPath: "",
+    gpuGttUsedPath: "",
+    gpuGttTotalPath: "",
+    gpuMemoryModel: "",
+    gpuPdev: "",
     devices: ["nvme0n1", "sda"],
     platformSensors: [],
     fans: []
   })
+})
+
+test("discovery parser captures the gpu memory model, gtt and pdev", () => {
+  const parsed = Model.parseDiscovery([
+    "gpu_gtt_used\t/sys/class/drm/card1/device/mem_info_gtt_used",
+    "gpu_gtt_total\t/sys/class/drm/card1/device/mem_info_gtt_total",
+    "gpu_memory_model\tunified",
+    "gpu_pdev\t0000:07:00.0"
+  ].join("\n"))
+  assert.equal(parsed.gpuGttUsedPath, "/sys/class/drm/card1/device/mem_info_gtt_used")
+  assert.equal(parsed.gpuGttTotalPath, "/sys/class/drm/card1/device/mem_info_gtt_total")
+  assert.equal(parsed.gpuMemoryModel, "unified")
+  assert.equal(parsed.gpuPdev, "0000:07:00.0")
+  // Only the two known models are accepted.
+  assert.equal(Model.parseDiscovery("gpu_memory_model\tquantum").gpuMemoryModel, "")
+})
+
+const GiB = 1024 * 1024 * 1024
+
+test("unified amdgpu memory is carve-out plus gtt against all of RAM", () => {
+  // Gondolin: a 1 GiB carve-out, 22.17 GiB GTT cap, 30.17 GiB MemTotal.
+  const reading = Model.gpuMemoryReading({
+    model: "unified",
+    vramUsed: 0.8 * GiB,
+    vramTotal: 1 * GiB,
+    gttUsed: 1.6 * GiB,
+    gttTotal: 23805124608,
+    memTotal: 31635028 * 1024
+  })
+  assert.equal(reading.kind, "unified")
+  assert.equal(reading.source, "sysfs")
+  assert.ok(Math.abs(reading.used - 2.4 * GiB) < 1)
+  assert.ok(Math.abs(reading.capacity - (31635028 * 1024 + GiB)) < 1)
+  assert.ok(Math.abs(reading.percent - 7.7) < 0.1)
+  assert.ok(Math.abs(reading.limitPercent - 74.3) < 0.1)
+  // Warning colours follow the cap, not the far side of RAM.
+  assert.ok(Math.abs(reading.pressure - 10.4) < 0.1)
+})
+
+test("unified memory without sysfs counters uses the fdinfo sum", () => {
+  const reading = Model.gpuMemoryReading({ model: "unified", vramUsed: -1, vramTotal: -1, gttUsed: -1, gttTotal: -1, fdinfoUsed: 4 * GiB, memTotal: 16 * GiB })
+  assert.equal(reading.kind, "unified")
+  assert.equal(reading.source, "fdinfo")
+  assert.equal(reading.percent, 25)
+  assert.equal(reading.limitPercent, -1)
+  assert.equal(reading.pressure, 25)
+  // Nothing measured yet: no tile at all rather than a false 0%.
+  assert.equal(Model.gpuMemoryReading({ model: "unified", fdinfoUsed: -1, memTotal: 16 * GiB }).kind, "")
+})
+
+test("discrete memory is vram against the card's own total", () => {
+  const reading = Model.gpuMemoryReading({ model: "discrete", vramUsed: 2 * GiB, vramTotal: 8 * GiB, gttUsed: 300 * 1024 * 1024, gttTotal: 16 * GiB, memTotal: 32 * GiB })
+  assert.equal(reading.kind, "discrete")
+  assert.equal(reading.percent, 25)
+  assert.equal(reading.pressure, 25)
+  assert.equal(reading.spill, 300 * 1024 * 1024)
+  assert.equal(Model.gpuMemoryReading({ model: "discrete", vramUsed: -1, vramTotal: 8 * GiB }).kind, "")
+  // An unknown model with VRAM counters is shown as before: VRAM.
+  assert.equal(Model.gpuMemoryReading({ model: "", vramUsed: GiB, vramTotal: 4 * GiB }).kind, "discrete")
 })
 
 test("discovery parser captures gpu sensor paths alongside cpu and disks", () => {
@@ -238,7 +301,7 @@ test("manifest describes a public bar widget with configurable thresholds", () =
   const manifest = JSON.parse(fs.readFileSync(path.join(root, "manifest.json"), "utf8"))
   assert.equal(manifest.schemaVersion, 1)
   assert.equal(manifest.id, "harshith.system-monitor")
-  assert.equal(manifest.version, "1.6.0")
+  assert.equal(manifest.version, "1.7.0")
   assert.equal(manifest.license, "MIT")
   assert.equal(manifest.homepage, "https://github.com/orospakr/omarchy-system-monitor")
   assert.equal(manifest.barWidget.defaultSection, "right")

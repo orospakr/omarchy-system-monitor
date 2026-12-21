@@ -97,9 +97,9 @@ const fdinfoA = [
 test("drm clients are deduplicated per pdev and client id", () => {
   const clients = Procs.parseDrmClients(fdinfoA)
   assert.deepEqual(Object.keys(clients).sort(), ["0000:07:00.0|6", "0000:07:00.0|9"])
-  assert.equal(clients["0000:07:00.0|6"].vram, 256 * 1024 * 1024)
+  assert.equal(clients["0000:07:00.0|6"].regions.vram, 256 * 1024 * 1024)
   // Older kernels' drm-memory-vram stands in for resident.
-  assert.equal(clients["0000:07:00.0|9"].vram, 1024 * 1024)
+  assert.equal(clients["0000:07:00.0|9"].regions.vram, 1024 * 1024)
   // The capacity line is an engine count, not busy time.
   assert.equal(clients["0000:07:00.0|9"].engines["capacity-gfx"], undefined)
 })
@@ -121,6 +121,55 @@ test("gpu share takes each client's busiest engine", () => {
   assert.equal(second.byPid[300].engine, "gfx")
   assert.equal(second.byPid[400].gpu, 25)
   assert.equal(second.byPid[400].engine, "dec")
+})
+
+const fdinfoRegions = [
+  // amdgpu APU: resident wins over total, control regions are not memory.
+  "/proc/500/fdinfo/7:drm-pdev:\t0000:07:00.0",
+  "/proc/500/fdinfo/7:drm-client-id:\t11",
+  "/proc/500/fdinfo/7:drm-total-vram:\t900 MiB",
+  "/proc/500/fdinfo/7:drm-resident-vram:\t100 MiB",
+  "/proc/500/fdinfo/7:drm-resident-gtt:\t50 MiB",
+  "/proc/500/fdinfo/7:drm-resident-cpu:\t0",
+  "/proc/500/fdinfo/7:drm-resident-doorbell:\t8 KiB",
+  // A second card, as on a hybrid laptop.
+  "/proc/500/fdinfo/8:drm-pdev:\t0000:03:00.0",
+  "/proc/500/fdinfo/8:drm-client-id:\t2",
+  "/proc/500/fdinfo/8:drm-resident-vram:\t1 GiB",
+  // An Apple Silicon client: one region, named by the driver.
+  "/proc/600/fdinfo/4:drm-pdev:\t206400000.gpu",
+  "/proc/600/fdinfo/4:drm-client-id:\t3",
+  "/proc/600/fdinfo/4:drm-total-memory:\t64 MiB",
+  // A client that reports no memory at all.
+  "/proc/700/fdinfo/4:drm-pdev:\t206400000.gpu",
+  "/proc/700/fdinfo/4:drm-client-id:\t4",
+  "/proc/700/fdinfo/4:drm-engine-render:\t5 ns"
+].join("\n")
+
+test("client memory adds up the regions a card's model counts", () => {
+  const MiB = 1024 * 1024
+  const clients = Procs.parseDrmClients(fdinfoRegions)
+  const apu = clients["0000:07:00.0|11"]
+  assert.equal(Procs.clientMemory(apu, ["vram"]), 100 * MiB)
+  assert.equal(Procs.clientMemory(apu, ["vram", "gtt"]), 150 * MiB)
+  assert.equal(Procs.clientMemory(apu, null), 150 * MiB)
+  assert.equal(Procs.clientMemory(clients["206400000.gpu|3"], null), 64 * MiB)
+  assert.equal(Procs.clientMemory(clients["206400000.gpu|4"], null), -1)
+  assert.equal(Procs.clientMemory(clients["206400000.gpu|3"], ["vram"]), -1)
+})
+
+test("device totals keep to one card and tell no data from zero", () => {
+  const MiB = 1024 * 1024
+  const clients = Procs.parseDrmClients(fdinfoRegions)
+  const asahi = Procs.clientsForDevice(clients, "206400000.gpu")
+  assert.deepEqual(Object.keys(asahi).sort(), ["206400000.gpu|3", "206400000.gpu|4"])
+  assert.equal(Procs.totalClientMemory(asahi, null), 64 * MiB)
+  assert.equal(Procs.totalClientMemory(Procs.clientsForDevice(clients, "0000:03:00.0"), ["vram"]), 1024 * MiB)
+  assert.equal(Object.keys(Procs.clientsForDevice(clients, "")).length, 4)
+  assert.equal(Procs.totalClientMemory(Procs.clientsForDevice(clients, "nothing"), null), -1)
+  // Per-pid summaries count the regions asked for.
+  const summary = Procs.summarizeGpu(Procs.clientsForDevice(clients, "0000:07:00.0"), null, 1000, ["vram", "gtt"])
+  assert.equal(summary.byPid[500].vram, 150 * MiB)
 })
 
 test("gpu scan output splits into stat and fdinfo halves", () => {
@@ -146,4 +195,5 @@ test("top rows drop empty readings and break ties on pid", () => {
 test("scan scripts are fixed strings with nothing interpolated", () => {
   assert.doesNotMatch(Procs.STAT_SCAN_SCRIPT, /\$/)
   assert.doesNotMatch(Procs.GPU_SCAN_SCRIPT, /\$/)
+  assert.doesNotMatch(Procs.FDINFO_SCAN_SCRIPT, /\$/)
 })

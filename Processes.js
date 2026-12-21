@@ -17,16 +17,26 @@ var KERNEL_THREAD_FLAG = 0x00200000
 // interpolated into it.
 var STAT_SCAN_SCRIPT = "cat /proc/[0-9]*/stat 2>/dev/null"
 
-// The stat lines, then the DRM fdinfo of every file descriptor that points at
-// a GPU device node. Resolving the fd links first and reading only those
-// fdinfo files costs about a tenth of grepping every fdinfo on the system.
-// Only processes this user may ptrace are readable, which is what a desktop
-// user wants to see anyway.
-var GPU_SCAN_SCRIPT = STAT_SCAN_SCRIPT + "\n" +
-  "echo '#fdinfo'\n" +
+// The DRM fdinfo of every file descriptor that points at a GPU device node.
+// Resolving the fd links first and reading only those fdinfo files costs
+// about a tenth of grepping every fdinfo on the system. Only processes this
+// user may ptrace are readable, which is what a desktop user wants to see
+// anyway. Memory keys are taken for every region the driver names (vram and
+// gtt on amdgpu; system, stolen and vram0 on xe; whatever asahi or panfrost
+// call theirs), so the panel can pick the regions that matter for the card.
+var FDINFO_SCAN_SCRIPT =
   "find /proc/[0-9]*/fd -maxdepth 1 -lname '/dev/dri/*' 2>/dev/null" +
   " | sed 's|/fd/|/fdinfo/|'" +
-  " | xargs -r grep -s -H -E '^drm-(pdev|client-id|engine-[a-z0-9_]+|resident-vram|memory-vram|total-vram):'"
+  " | xargs -r grep -s -H -E '^drm-(pdev|client-id|engine-[a-z0-9_]+|(resident|memory|total)-[a-z0-9_-]+):'"
+
+// The stat lines, then the fdinfo lines, for the GPU pages.
+var GPU_SCAN_SCRIPT = STAT_SCAN_SCRIPT + "\n" +
+  "echo '#fdinfo'\n" +
+  FDINFO_SCAN_SCRIPT
+
+// amdgpu's non-memory "regions": on-chip resources and doorbell pages that
+// fdinfo reports alongside real memory. Left out when every region counts.
+var CONTROL_REGIONS = { oa: true, gws: true, gds: true, doorbell: true, mmioremap: true }
 
 function sanitizeName(value) {
   return String(value === undefined || value === null ? "" : value)
@@ -121,7 +131,9 @@ function parseDrmBytes(value) {
 // grep -H output, one "/proc/<pid>/fdinfo/<fd>:drm-key:\tvalue" per line.
 // Several fds (and, after a fork, several processes) can share one DRM
 // client, so clients are keyed on pdev + client-id and claimed by the
-// lowest pid that holds them.
+// lowest pid that holds them. Each client keeps its bytes per memory region:
+// resident where the driver says so, else the older drm-memory-*, else
+// drm-total-* as the last resort.
 function parseDrmClients(raw) {
   var lines = String(raw || "").split("\n")
   var byFd = ({})
@@ -133,18 +145,19 @@ function parseDrmClients(raw) {
     var fdKey = match[1] + "/" + match[2]
     var record = byFd[fdKey]
     if (!record) {
-      record = { pid: Number(match[1]), pdev: "", clientId: "", engines: ({}), resident: -1, memory: -1, total: -1 }
+      record = { pid: Number(match[1]), pdev: "", clientId: "", engines: ({}), resident: ({}), memory: ({}), total: ({}) }
       byFd[fdKey] = record
       order.push(fdKey)
     }
     var key = match[3]
     var value = match[4]
+    var region = key.match(/^drm-(resident|memory|total)-([a-z0-9_-]+)$/)
     if (key === "drm-pdev") record.pdev = value.trim()
     else if (key === "drm-client-id") record.clientId = value.trim()
-    else if (key === "drm-resident-vram") record.resident = parseDrmBytes(value)
-    else if (key === "drm-memory-vram") record.memory = parseDrmBytes(value)
-    else if (key === "drm-total-vram") record.total = parseDrmBytes(value)
-    else if (key.indexOf("drm-engine-") === 0) {
+    else if (region) {
+      var bytes = parseDrmBytes(value)
+      if (bytes >= 0) record[region[1]][region[2]] = bytes
+    } else if (key.indexOf("drm-engine-") === 0) {
       var ns = String(value).trim().match(/^([0-9]+)\s*ns$/)
       // drm-engine-capacity-* is an engine count, not busy time.
       if (ns && key.indexOf("drm-engine-capacity-") !== 0) record.engines[key.slice(11)] = Number(ns[1])
@@ -158,19 +171,63 @@ function parseDrmClients(raw) {
     var clientKey = fd.pdev + "|" + fd.clientId
     var existing = clients[clientKey]
     if (existing && existing.pid <= fd.pid) continue
-    // Resident VRAM is what actually sits in the card's memory; older
-    // kernels only publish drm-memory-vram, and total is the last resort.
-    var vram = fd.resident >= 0 ? fd.resident : (fd.memory >= 0 ? fd.memory : fd.total)
-    clients[clientKey] = { pid: fd.pid, engines: fd.engines, vram: vram }
+    var regions = ({})
+    var names = [fd.total, fd.memory, fd.resident]
+    for (var n = 0; n < names.length; n++) {
+      for (var name in names[n]) regions[name] = names[n][name]
+    }
+    clients[clientKey] = { pid: fd.pid, pdev: fd.pdev, engines: fd.engines, regions: regions }
   }
   return clients
 }
 
-// Per-pid GPU busy share and VRAM from two consecutive client sets. A
+// A client's bytes in the given regions. `regions` null means every region
+// except amdgpu's control ones; -1 when the client named none of them, so a
+// driver that reports no memory at all is told apart from one reporting 0.
+function clientMemory(client, regions) {
+  var sum = -1
+  if (regions) {
+    for (var i = 0; i < regions.length; i++) {
+      var bytes = client.regions[regions[i]]
+      if (bytes !== undefined) sum = Math.max(0, sum) + bytes
+    }
+    return sum
+  }
+  for (var name in client.regions) {
+    if (CONTROL_REGIONS[name]) continue
+    sum = Math.max(0, sum) + client.regions[name]
+  }
+  return sum
+}
+
+// The clients that belong to one card. An empty pdev keeps them all.
+function clientsForDevice(clients, pdev) {
+  if (!pdev) return clients
+  var picked = ({})
+  for (var key in clients) {
+    if (clients[key].pdev === pdev) picked[key] = clients[key]
+  }
+  return picked
+}
+
+// Every client's memory in `regions`, added up: the device-wide figure for a
+// card whose driver publishes none. Shared buffers count once per client
+// holding them, so it runs a little high. -1 when no client named a region.
+function totalClientMemory(clients, regions) {
+  var total = -1
+  for (var key in clients) {
+    var bytes = clientMemory(clients[key], regions)
+    if (bytes >= 0) total = Math.max(0, total) + bytes
+  }
+  return total
+}
+
+// Per-pid GPU busy share and memory from two consecutive client sets. Memory
+// is the client's bytes in `regions` (see clientMemory). A
 // client's busy share is its busiest engine's, so a video decode shows up
 // even though the graphics engine sits idle; a process with several clients
 // adds them up, capped at 100%.
-function summarizeGpu(clients, previous, nowMs) {
+function summarizeGpu(clients, previous, nowMs, regions) {
   var elapsedNs = previous && previous.time > 0 ? (nowMs - previous.time) * 1e6 : 0
   var usable = elapsedNs > 0 && elapsedNs < 30e9
   var byPid = ({})
@@ -181,7 +238,8 @@ function summarizeGpu(clients, previous, nowMs) {
       entry = { gpu: usable ? 0 : -1, engine: "", enginePercent: -1, vram: 0 }
       byPid[client.pid] = entry
     }
-    if (client.vram > 0) entry.vram += client.vram
+    var bytes = clientMemory(client, regions === undefined ? ["vram"] : regions)
+    if (bytes > 0) entry.vram += bytes
 
     var before = usable && previous.clients ? previous.clients[key] : null
     if (!before) continue
@@ -236,6 +294,10 @@ if (typeof module !== "undefined" && module.exports) {
     NAME_LIMIT: NAME_LIMIT,
     STAT_SCAN_SCRIPT: STAT_SCAN_SCRIPT,
     GPU_SCAN_SCRIPT: GPU_SCAN_SCRIPT,
+    FDINFO_SCAN_SCRIPT: FDINFO_SCAN_SCRIPT,
+    clientMemory: clientMemory,
+    clientsForDevice: clientsForDevice,
+    totalClientMemory: totalClientMemory,
     sanitizeName: sanitizeName,
     parseStatLine: parseStatLine,
     parseProcessTable: parseProcessTable,

@@ -2,6 +2,25 @@
 
 All notable changes to this project will be documented in this file.
 
+## 1.7.0 - 2026-12-21 (orospakr fork)
+
+- GPU memory follows the kind of GPU. A discrete card keeps its VRAM tile. On
+  a unified-memory GPU (AMD APU, Intel iGPU, Apple Silicon) the tile becomes
+  GPU MEM: the share of all system RAM the GPU holds, with a tick on the
+  meter where the driver's cap falls. Warning colours follow the cap
+- AMD APUs count the boot-time carve-out plus the RAM borrowed through the GTT
+  (`mem_info_gtt_*`), against MemTotal plus the carve-out. Discovery tells an
+  APU from a discrete card by amdgpu's `vddnb` sensor
+- Intel iGPUs and Apple Silicon (`asahi`), which publish no device-wide memory
+  counters, add up their clients' DRM `fdinfo` while the panel is open. The
+  Apple Silicon path is untested on hardware; the tile stays hidden if the
+  driver reports nothing
+- The GPU memory page ranks processes by the regions that count for the card
+  (VRAM; VRAM plus GTT on an APU; every region elsewhere), and the GPU pages
+  only list clients of the card being shown
+- A discrete card's VRAM page notes how much the driver has spilled into
+  system RAM
+
 ## 1.6.0 - 2026-12-21 (orospakr fork)
 
 - The CPU, Memory, GPU and VRAM tiles open a drill-down page that slides in

@@ -135,6 +135,23 @@ done
 # device IDs, and still reports a temperature-only card when it is all there is.
 # Overridable so the discovery logic can be exercised against fixture trees
 # that stand in for hardware this machine does not have.
+#
+# Memory model. A discrete card has VRAM of its own; an integrated GPU shares
+# system RAM, and whatever "VRAM" it reports is a slice the firmware set aside
+# at boot. The panel treats the two differently, so each card is classified:
+#
+#   amdgpu APU    the driver gives only APUs a northbridge voltage sensor,
+#                 labelled vddnb (the same test omarchy-apply-gpu-memory uses).
+#                 VRAM is the carve-out; the GTT is RAM the GPU borrows.
+#   Intel iGPU    always the PCI device at 00:02.0, on i915 or xe. Neither
+#                 publishes device-wide memory counters.
+#   SoC GPUs      a platform (non-PCI) device with a render node: Apple
+#                 Silicon's asahi, and the Arm GPUs (panfrost, panthor, msm,
+#                 v3d). No device-wide counters either.
+#
+# Without device-wide counters the panel adds up the per-client DRM fdinfo of
+# the card instead (gpu_pdev names it), so such a card is kept even when it
+# publishes neither utilisation nor temperature.
 drm_root="${OMARCHY_SYSMON_DRM_ROOT:-/sys/class/drm}"
 
 best_rank=-1
@@ -143,6 +160,27 @@ gpu_busy=""
 gpu_temp=""
 gpu_vram_used=""
 gpu_vram_total=""
+gpu_gtt_used=""
+gpu_gtt_total=""
+gpu_memory_model=""
+gpu_pdev=""
+
+amd_apu() { # <device>
+  local label
+  for label in "$1"/hwmon/hwmon*/in*_label; do
+    [[ -r "$label" ]] || continue
+    [[ "$(<"$label")" == "vddnb" ]] && return 0
+  done
+  return 1
+}
+
+has_render_node() { # <device>
+  local node
+  for node in "$1"/drm/renderD*; do
+    [[ -e "$node" ]] && return 0
+  done
+  return 1
+}
 
 for card in "$drm_root"/card*; do
   name="${card##*/}"
@@ -168,15 +206,28 @@ for card in "$drm_root"/card*; do
     break
   done
 
+  vendor=""
+  [[ -r "$device/vendor" ]] && IFS= read -r vendor <"$device/vendor"
+  slot="$(basename "$(readlink -f "$device")")"
+  model="discrete"
+  if [[ "$vendor" == "0x1002" ]]; then
+    amd_apu "$device" && model="unified"
+  elif [[ "$vendor" == "0x8086" && "$slot" == "0000:00:02.0" ]]; then
+    model="unified"
+  elif [[ -z "$vendor" ]] && has_render_node "$device"; then
+    model="unified"
+  fi
+
   # Nothing readable here — an NVIDIA card on the proprietary driver, or a
-  # display-only device. Reporting it would mean a panel full of dashes.
-  [[ -n "$busy" || -n "$temp" ]] || continue
+  # display-only device. Reporting it would mean a panel full of dashes. A
+  # unified GPU still has its clients' fdinfo to add up.
+  [[ -n "$busy" || -n "$temp" || "$model" == "unified" ]] || continue
 
   vram=0
   [[ -r "$device/mem_info_vram_total" ]] && IFS= read -r vram <"$device/mem_info_vram_total"
   [[ "$vram" =~ ^[0-9]+$ ]] || vram=0
 
-  if [[ -n "$busy" ]]; then rank=2; else rank=1; fi
+  if [[ -n "$busy" ]]; then rank=2; elif [[ -n "$temp" ]]; then rank=1; else rank=0; fi
   if (( rank > best_rank )) || { (( rank == best_rank )) && (( vram > best_vram )); }; then
     best_rank=$rank
     best_vram=$vram
@@ -184,8 +235,14 @@ for card in "$drm_root"/card*; do
     gpu_temp="$temp"
     gpu_vram_used=""
     gpu_vram_total=""
+    gpu_gtt_used=""
+    gpu_gtt_total=""
     [[ -r "$device/mem_info_vram_used" ]] && gpu_vram_used="$device/mem_info_vram_used"
     [[ -r "$device/mem_info_vram_total" ]] && gpu_vram_total="$device/mem_info_vram_total"
+    [[ -r "$device/mem_info_gtt_used" ]] && gpu_gtt_used="$device/mem_info_gtt_used"
+    [[ -r "$device/mem_info_gtt_total" ]] && gpu_gtt_total="$device/mem_info_gtt_total"
+    gpu_memory_model="$model"
+    gpu_pdev="$slot"
   fi
 done
 
@@ -193,4 +250,8 @@ done
 [[ -n "$gpu_temp" ]] && printf 'gpu_temp\t%s\n' "$gpu_temp"
 [[ -n "$gpu_vram_used" ]] && printf 'gpu_vram_used\t%s\n' "$gpu_vram_used"
 [[ -n "$gpu_vram_total" ]] && printf 'gpu_vram_total\t%s\n' "$gpu_vram_total"
+[[ -n "$gpu_gtt_used" ]] && printf 'gpu_gtt_used\t%s\n' "$gpu_gtt_used"
+[[ -n "$gpu_gtt_total" ]] && printf 'gpu_gtt_total\t%s\n' "$gpu_gtt_total"
+[[ -n "$gpu_memory_model" ]] && printf 'gpu_memory_model\t%s\n' "$gpu_memory_model"
+[[ -n "$gpu_pdev" ]] && printf 'gpu_pdev\t%s\n' "$gpu_pdev"
 exit 0

@@ -12,7 +12,10 @@ background daemon or telemetry service.
 > This is [orospakr](https://github.com/orospakr)'s fork of
 > [Harshith292002/omarchy-system-monitor](https://github.com/Harshith292002/omarchy-system-monitor).
 > It adds [drill-down pages](#drill-down-pages): click the CPU, Memory, GPU,
-> or VRAM tile to see the processes behind the number. The plugin id is
+> or GPU memory tile to see the processes behind the number. It also shows
+> [GPU memory](#gpu-memory-discrete-and-unified) the way each kind of GPU
+> actually uses it: VRAM on a discrete card, a share of system RAM on an
+> integrated one. The plugin id is
 > unchanged (`harshith.system-monitor`), so it replaces an installed copy of
 > the original in place.
 
@@ -24,8 +27,11 @@ background daemon or telemetry service.
 
 - Adaptive bar widget that can show CPU, memory, GPU, or both
 - Expandable dashboard for CPU, RAM, temperature, load, and uptime
-- Drill-down pages: the CPU, Memory, GPU, and VRAM tiles slide in a page
-  listing the processes behind each number
+- Drill-down pages: the CPU, Memory, GPU, and GPU memory tiles slide in a
+  page listing the processes behind each number
+- GPU memory shown per kind of GPU: VRAM on a discrete card; on an AMD APU,
+  Intel iGPU, or Apple Silicon, the share of system RAM the GPU holds, with
+  the driver's cap marked on the meter
 - Platform sensor section on Apple Silicon (Asahi): every labelled SMC
   temperature and power rail, since no SoC die sensor exists there
 - Fan control on Apple Silicon (optional, via the `asahi-fanctl` helper):
@@ -33,7 +39,7 @@ background daemon or telemetry service.
   curve presets
 - Bar `Temp` mode: heatpipe watts on Asahi (`HEAT`), package °C elsewhere
   (`TEMP`); never selected by Adaptive
-- GPU utilization, temperature, and VRAM, with per-sensor vendor fallbacks
+- GPU utilization, temperature, and memory, with per-sensor vendor fallbacks
 - Two-minute CPU, memory, and GPU history with per-core utilization
 - Mirrored network throughput history on a shared scale
 - Automatic disk discovery with live read and write rates
@@ -47,14 +53,14 @@ background daemon or telemetry service.
 
 ## Drill-down pages
 
-The CPU, Memory, GPU, and VRAM tiles carry a `›`. Click one (or move the
+The CPU, Memory, GPU, and GPU memory (VRAM or GPU MEM) tiles carry a `›`. Click one (or move the
 cursor onto it with the arrow keys and press `Enter`) and its page slides in
 over the dashboard: the live reading, its two-minute history, and the twelve
 processes that account for it. The back button, `Esc`, `←` or `Backspace`
 slides back.
 
 <p align="center">
-  <img src="docs/screenshots/drilldown-tiles.png" alt="The dashboard's tile rows: CPU, Memory, GPU and VRAM tiles each show a chevron marking them as clickable; the temperature tiles do not" width="459">
+  <img src="docs/screenshots/drilldown-tiles.png" alt="The dashboard's tile rows: CPU, Memory, GPU and GPU MEM tiles each show a chevron marking them as clickable; the temperature tiles do not. GPU MEM reads 8% of RAM, with a tick on its meter where the driver's cap falls" width="459">
 </p>
 
 <table>
@@ -63,8 +69,8 @@ slides back.
     <td><img src="docs/screenshots/drilldown-memory.png" alt="Memory page: used and swap totals, history, and the processes with the most resident memory" width="380"></td>
   </tr>
   <tr>
-    <td valign="top"><img src="docs/screenshots/drilldown-gpu.png" alt="GPU page: card load, temperature and VRAM, history, and the processes keeping the GPU busy" width="380"></td>
-    <td valign="top"><img src="docs/screenshots/drilldown-vram.png" alt="VRAM page: VRAM in use, history, and the processes holding the most of it" width="380"></td>
+    <td valign="top"><img src="docs/screenshots/drilldown-gpu.png" alt="GPU page: card load, temperature and shared memory, history, and the processes keeping the GPU busy" width="380"></td>
+    <td valign="top"><img src="docs/screenshots/drilldown-gpu-memory.png" alt="GPU Memory page on an AMD APU: GPU memory as a share of all RAM with the driver's cap, history, and the processes holding the most VRAM plus GTT" width="380"></td>
   </tr>
 </table>
 
@@ -73,9 +79,9 @@ slides back.
 | CPU | CPU time since the last sample as a share of one thread, the way `top` counts it, so a process pinning a core reads 100% whatever the core count. A thread at 95% or more is drawn in the warning color. |
 | Memory | Resident memory (RSS) |
 | GPU | The process's busiest GPU engine over the last sample, so video decode counts as well as graphics |
-| VRAM | Resident VRAM |
+| VRAM / GPU Memory | Resident GPU memory: VRAM on a discrete card; VRAM plus GTT on an AMD APU; every memory region the driver reports elsewhere |
 
-Kernel threads are shown in brackets. The GPU and VRAM pages read DRM
+Kernel threads are shown in brackets. The GPU and GPU memory pages read DRM
 `fdinfo`, which the kernel only shows for processes you own; that covers
 the compositor and your apps. Per-process GPU shares are measured over the
 sample interval while the card's own figure is instantaneous, so the two
@@ -84,8 +90,41 @@ need not add up.
 Process lists cost nothing until a page is on screen. While one is, the
 panel takes one snapshot per open-refresh interval (2 s by default): a single
 read of every `/proc/<pid>/stat` for CPU and memory, plus the `fdinfo` of
-GPU file descriptors on the GPU and VRAM pages. Closing the page or the panel
-stops it.
+GPU file descriptors on the GPU and GPU memory pages. Closing the page or the
+panel stops it.
+
+## GPU memory: discrete and unified
+
+A discrete card has VRAM of its own, and running out of it is what makes
+games stutter. An integrated GPU has none. Whatever "VRAM" it reports is a
+slice of RAM the firmware set aside at boot, and the GPU borrows ordinary RAM
+beyond that through the GTT. A VRAM percentage means little there. On an AMD
+APU with a 1 GiB carve-out, the slice sits at 80% all day without anything
+going wrong. So the tile changes with the kind of GPU:
+
+| | Discrete (Radeon, Arc) | Unified (AMD APU, Intel iGPU, Apple Silicon) |
+| --- | --- | --- |
+| Tile | **VRAM**: share of the card's VRAM | **GPU MEM**: share of all system RAM the GPU holds |
+| Detail | used / VRAM | used / total RAM (MemTotal plus the carve-out Linux never sees) |
+| Meter mark | none | a tick where the driver's cap falls (amdgpu: carve-out plus GTT size) |
+| Warning colours | against VRAM | against the cap, the point where allocations start failing |
+| Page summary | adds VRAM spilled into system RAM (GTT) | adds the cap |
+
+The kind is detected per card at startup. An AMD APU is recognised by its
+`vddnb` voltage sensor, which amdgpu gives only APUs (the same test
+`omarchy-apply-gpu-memory` uses). Intel integrated graphics is always PCI
+`00:02.0`. A non-PCI device with a render node is an SoC GPU such as Apple
+Silicon's `asahi`. On a hybrid laptop the discrete card wins, as before.
+
+On an AMD APU the figures come from `mem_info_vram_*` and `mem_info_gtt_*`.
+Omarchy raises the GTT cap from half of RAM to all of RAM but 8 GiB
+(`ttm.pages_limit`), so on a 32 GB machine the tick sits near 74%. Intel
+iGPUs and Apple Silicon publish no device-wide memory counters, so there the
+tile adds up the DRM `fdinfo` of the card's clients. That covers only
+processes you own, counts a buffer shared between two processes twice, and
+has no cap to mark. The Apple Silicon path follows the generic DRM `fdinfo`
+format and has not yet been tried on a Mac. If the driver reports no memory
+there, the tile stays hidden.
 
 ## Install
 
@@ -109,7 +148,7 @@ omarchy restart shell
 | Left-click | Open or close the dashboard |
 | Right-click | Cycle `Adaptive` → `CPU` → `Memory` → `Both` → `Icon` (`GPU` is added to the cycle automatically when a card publishes a utilization counter) |
 | Middle-click | Open `btop` |
-| Click a tile with a `›` (CPU, Memory, GPU, VRAM) | Slide in that metric's page: its live reading, its two-minute history, and the processes behind it |
+| Click a tile with a `›` (CPU, Memory, GPU, VRAM or GPU MEM) | Slide in that metric's page: its live reading, its two-minute history, and the processes behind it |
 | `Esc`, `←` or `Backspace` on a page | Back to the dashboard (`Esc` on the dashboard closes it) |
 | `R` while open | Refresh metrics now |
 | `B` while open | Open `btop` |
@@ -118,7 +157,7 @@ Arrow keys move the cursor across the drill-down tiles and the action row;
 `Enter` opens the highlighted one. A keybind can open a page directly:
 
 ```sh
-omarchy-shell harshith.system-monitor drill cpu   # or memory, gpu, vram
+omarchy-shell harshith.system-monitor drill cpu   # or memory, gpu, vram (the GPU memory page)
 ```
 
 Adaptive mode displays whichever of CPU or memory is currently under more
@@ -134,9 +173,9 @@ pressure. Warning and critical colors follow the active Omarchy theme.
 | Disk throughput | `/proc/diskstats` and `/sys/class/block` |
 | CPU temperature | `/sys/class/hwmon` (`coretemp`, `k10temp`, or `zenpower`) |
 | Platform sensors (Apple Silicon/Asahi) | `/sys/class/hwmon` (`macsmc_hwmon` labelled temps and power rails) |
-| GPU load, temperature, and VRAM | `/sys/class/drm/card*/device` (`gpu_busy_percent`, `hwmon`, `mem_info_vram_*`) |
+| GPU load, temperature, and memory | `/sys/class/drm/card*/device` (`gpu_busy_percent`, `hwmon`, `mem_info_vram_*`, `mem_info_gtt_*`); DRM `fdinfo` for unified GPUs without memory counters |
 | Filesystem capacity | `df -P -k -l -T` |
-| Processes (drill-down pages only) | `/proc/<pid>/stat` for CPU (share of one thread, like `top`) and resident memory; DRM `fdinfo` of each GPU file descriptor for per-process GPU engine time and resident VRAM |
+| Processes (drill-down pages only) | `/proc/<pid>/stat` for CPU (share of one thread, like `top`) and resident memory; DRM `fdinfo` of each GPU file descriptor for per-process GPU engine time and resident GPU memory |
 
 Temperature is shown when a supported package sensor is available. Apple
 Silicon Macs on Asahi have none — the SoC's die temperatures live in the PMU,
@@ -157,11 +196,12 @@ disappear as they are mounted. Nothing to configure.
 Each GPU tile is gated on its own sensor, because vendors expose different
 subsets:
 
-| Driver | Utilization | Temperature | VRAM |
+| Driver | Utilization | Temperature | GPU memory |
 | --- | --- | --- | --- |
-| `amdgpu` | yes | yes (`temp1_input`) | yes |
-| `i915` (Intel, pre-Arc) | no | yes, kernel 6.12+ (`temp1_input`) | no |
-| `xe` (Intel, Arc/Meteor Lake/Lunar Lake+) | no | yes, kernel 6.15+ (`temp2_input` — `xe` has no `temp1`) | no |
+| `amdgpu` | yes | yes (`temp1_input`) | yes: VRAM, or VRAM plus GTT on an APU |
+| `i915` (Intel, pre-Arc) | no | yes, kernel 6.12+ (`temp1_input`) | integrated only, from `fdinfo` |
+| `xe` (Intel, Arc/Meteor Lake/Lunar Lake+) | no | yes, kernel 6.15+ (`temp2_input` — `xe` has no `temp1`) | integrated only, from `fdinfo` |
+| `asahi` (Apple Silicon) | no | no | from `fdinfo` (untested) |
 | `nouveau` | no | yes (`temp1_input`) | no |
 | NVIDIA proprietary | no | no | no |
 

@@ -145,6 +145,10 @@ function parseDiscovery(raw) {
     gpuTempPath: "",
     gpuVramUsedPath: "",
     gpuVramTotalPath: "",
+    gpuGttUsedPath: "",
+    gpuGttTotalPath: "",
+    gpuMemoryModel: "",
+    gpuPdev: "",
     devices: [],
     platformSensors: [],
     fans: []
@@ -160,6 +164,10 @@ function parseDiscovery(raw) {
     else if (key === "gpu_temp") result.gpuTempPath = value
     else if (key === "gpu_vram_used") result.gpuVramUsedPath = value
     else if (key === "gpu_vram_total") result.gpuVramTotalPath = value
+    else if (key === "gpu_gtt_used") result.gpuGttUsedPath = value
+    else if (key === "gpu_gtt_total") result.gpuGttTotalPath = value
+    else if (key === "gpu_memory_model" && (value === "discrete" || value === "unified")) result.gpuMemoryModel = value
+    else if (key === "gpu_pdev") result.gpuPdev = value
     else if (key === "disk" && value !== "") result.devices.push(value)
     else if (key === "platform_sensor" && value !== "") {
       // "path\tkind\tlabel": the label is everything past the second field,
@@ -212,6 +220,75 @@ function parseByteCount(raw) {
   if (text === "") return -1
   var value = Number(text)
   return isFinite(value) && value >= 0 ? value : -1
+}
+
+// What the GPU memory tile shows, from whichever counters the card has.
+// Byte inputs are -1 when unknown.
+//
+//   discrete  VRAM is a pool of its own: used against the card's total. GTT
+//             is buffers the driver keeps in system RAM, reported as spill.
+//   unified   GPU memory is system RAM, so it is shown against all of RAM:
+//             MemTotal plus the carve-out the firmware hid from Linux. amdgpu
+//             counts the carve-out (VRAM) and the RAM it borrows (GTT);
+//             other drivers only have their clients' fdinfo, summed.
+//
+// `limit` is where the driver stops handing out memory (carve-out plus the
+// GTT cap) and `limitPercent` where that falls on the meter; -1 when the
+// driver has no such cap. `pressure` is the reading against the limit, which
+// is what the warning colours follow: nearing 100% of RAM is not reachable
+// when the cap sits at 74%.
+function gpuMemoryReading(input) {
+  var model = input.model
+  var vramUsed = finiteNumber(input.vramUsed, -1)
+  var vramTotal = finiteNumber(input.vramTotal, -1)
+  var gttUsed = finiteNumber(input.gttUsed, -1)
+  var gttTotal = finiteNumber(input.gttTotal, -1)
+  var fdinfoUsed = finiteNumber(input.fdinfoUsed, -1)
+  var memTotal = finiteNumber(input.memTotal, 0)
+  var none = { kind: "", used: -1, capacity: -1, percent: -1, limit: -1, limitPercent: -1, pressure: -1, spill: -1, source: "" }
+
+  if (model === "unified") {
+    var used = -1
+    var capacity = memTotal
+    var limit = -1
+    var source = ""
+    if (vramUsed >= 0 && vramTotal > 0) {
+      used = vramUsed + Math.max(0, gttUsed)
+      capacity = memTotal + vramTotal
+      if (gttTotal > 0) limit = Math.min(capacity, vramTotal + gttTotal)
+      source = "sysfs"
+    } else if (fdinfoUsed >= 0) {
+      used = fdinfoUsed
+      source = "fdinfo"
+    }
+    if (used < 0 || capacity <= 0) return none
+    var percent = clamp(used * 100 / capacity, 0, 100)
+    return {
+      kind: "unified",
+      used: used,
+      capacity: capacity,
+      percent: percent,
+      limit: limit,
+      limitPercent: limit > 0 && limit < capacity ? limit * 100 / capacity : -1,
+      pressure: limit > 0 ? clamp(used * 100 / limit, 0, 100) : percent,
+      spill: -1,
+      source: source
+    }
+  }
+
+  if (vramUsed < 0 || vramTotal <= 0) return none
+  var vramPercent = clamp(vramUsed * 100 / vramTotal, 0, 100)
+  return {
+    kind: "discrete",
+    used: vramUsed,
+    capacity: vramTotal,
+    percent: vramPercent,
+    limit: vramTotal,
+    limitPercent: -1,
+    pressure: vramPercent,
+    spill: gttUsed,
+    source: "sysfs"
+  }
 }
 
 // Platform sensors follow the hwmon ABI: temperatures in milli-degrees C,
@@ -313,6 +390,7 @@ if (typeof module !== "undefined" && module.exports) {
     parseDiscovery: parseDiscovery,
     parseGpuPercent: parseGpuPercent,
     parseByteCount: parseByteCount,
+    gpuMemoryReading: gpuMemoryReading,
     parseSensorValue: parseSensorValue,
     parseFilesystems: parseFilesystems,
     peakValue: peakValue,
