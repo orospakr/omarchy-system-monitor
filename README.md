@@ -34,6 +34,8 @@ background daemon or telemetry service.
   the driver's cap marked on the meter
 - Platform sensor section on Apple Silicon (Asahi): every labelled SMC
   temperature and power rail, since no SoC die sensor exists there
+- Intel Macs on a `macsmc` kernel: SMC temperatures and power, live fan
+  speeds, and what `t2fanrd` is doing with them
 - Fan control on Apple Silicon (optional, via the `asahi-fanctl` helper):
   live RPMs, SMC/Auto plus Quiet, Boost, Full, and custom heatpipe-power
   curve presets
@@ -173,7 +175,8 @@ pressure. Warning and critical colors follow the active Omarchy theme.
 | Network throughput | `/proc/net/route`, `/proc/net/dev` |
 | Disk throughput | `/proc/diskstats` and `/sys/class/block` |
 | CPU temperature | `/sys/class/hwmon` (`coretemp`, `k10temp`, or `zenpower`) |
-| Platform sensors (Apple Silicon/Asahi) | `/sys/class/hwmon` (`macsmc_hwmon` labelled temps and power rails) |
+| Platform sensors and fans (Apple Silicon and Intel Macs) | `/sys/class/hwmon` (`macsmc_hwmon` labelled temps, power rails and fans) |
+| Fan daemon (T2 Macs) | `/etc/t2fand.conf`, `/run/t2fand.pid` |
 | GPU load, temperature, and memory | `/sys/class/drm/card*/device` (`gpu_busy_percent`, `hwmon`, `mem_info_vram_*`, `mem_info_gtt_*`); DRM `fdinfo` for unified GPUs without memory counters |
 | Filesystem capacity | `df -P -k -l -T` |
 | Processes (drill-down pages only) | `/proc/<pid>/stat` for CPU (share of one thread, like `top`) and resident memory; DRM `fdinfo` of each GPU file descriptor for per-process GPU engine time and resident GPU memory |
@@ -224,6 +227,28 @@ memory, which picks the discrete adapter on hybrid systems without hard-coding
 device identifiers. Two temperature-only cards in one machine — an Intel iGPU
 next to an Arc card, for instance — cannot currently be told apart, and the
 first is used.
+
+## Intel Macs
+
+T2 kernels now drive the SMC with `macsmc_hwmon`, the same driver Asahi uses,
+so the panel gets SENSORS and FANS sections there too. The driver's ACPI
+backend is meant for every Intel Mac, but this has only been tried on an
+iMac Pro, which has a T2. The two kinds of Mac are told apart by architecture,
+because little else carries over: an Intel Mac has a CPU package sensor, so
+there is no HEAT tile, and the `asahi-fanctl` presets below do not apply.
+
+Kernels that still use the older `applesmc` driver for Intel Macs get neither
+section; the panel does not read it.
+
+The FANS section is read-only. When [`t2fanrd`](https://github.com/sharpenedblade/T2FanRD)
+is running it says so, and shows each fan's speed, its target, and the
+temperatures the daemon ramps it between. To change those, edit
+`/etc/t2fand.conf` and restart `t2fanrd`.
+
+SENSORS starts with memory, SSD, chipset, power supply, and package and system
+power, whichever of them the Mac publishes. "Show all sensors" lists the rest,
+which on an iMac Pro is over a hundred, many of them targets and limits
+rather than readings.
 
 ## Fan control (Apple Silicon, optional)
 

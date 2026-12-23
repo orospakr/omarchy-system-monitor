@@ -73,7 +73,13 @@ Item {
   property double lastSampleMs: 0
   property double lastFilesystemRefreshMs: 0
 
-  // Apple Silicon (Asahi) platform sensors. The specs array is the Instantiator
+  // Which kind of Mac the SMC sensors and fans below belong to: "asahi" for
+  // Apple Silicon, "intel" for an Intel Mac, "" for anything else.
+  // Both publish macsmc_hwmon, but only Asahi lacks a CPU package sensor and
+  // only Asahi has the asahi-fanctl helper.
+  property string macPlatform: ""
+
+  // Mac SMC platform sensors. The specs array is the Instantiator
   // model and only ever changes at discovery; the parallel values array is
   // reassigned on every sample. Keeping them separate stops a value update
   // from tearing down and rebuilding every sensor's FileView.
@@ -122,9 +128,12 @@ Item {
   // Heatpipe power (the SMC's PHPC reading): an estimate of the heat the
   // SoC is dissipating through its heatpipes. With no die temperature
   // exposed, this is the closest thing to a CPU thermal load Asahi offers —
-  // and the same input the fan curves follow. -1 when unavailable.
+  // and the same input the fan curves follow. -1 when unavailable, and on an
+  // Intel Mac, which has a real package sensor and whose "Heatpipe" rails include
+  // targets and limits (400 W on an iMac Pro) rather than live readings.
   readonly property real heatpipeWatts: {
     var value = -1
+    if (macPlatform !== "asahi") return value
     for (var i = 0; i < platformSensors.length; i++) {
       if (platformSensors[i].kind !== "power") continue
       if (String(platformSensors[i].label).indexOf("Heatpipe") < 0) continue
@@ -156,8 +165,25 @@ Item {
   property var fanValues: []
   property var fanTargets: []
 
-  readonly property bool fanCtlAvailable: fanMode !== ""
-  readonly property bool fansManual: fanMode !== "" && fanMode !== "auto"
+  readonly property bool fanCtlAvailable: macPlatform === "asahi" && fanMode !== ""
+  readonly property bool fansManual: fanCtlAvailable && fanMode !== "auto"
+
+  // ---- Fans on a T2 Mac ----
+  // t2fanrd owns the fans there, following CPU and GPU temperature. It has no
+  // control interface short of editing its root-owned config and restarting
+  // it, so the panel only reports what it is doing: the per-fan ramp from the
+  // config, and whether the process named in its pid file is really it.
+  property var t2FanCurves: ({})
+  property string t2FanPid: ""
+  property bool t2FanInstalled: false
+  property bool t2FanRunning: false
+
+  function refreshT2Fans() {
+    if (macPlatform !== "intel") return
+    t2FanConfigFile.reload()
+    t2FanPidFile.reload()
+    if (t2FanPid !== "") t2FanCommFile.reload()
+  }
 
   // Display rows: specs zipped with their live readings.
   readonly property var fans: {
@@ -320,6 +346,7 @@ Item {
       var fanFile = fanFileViews.objectAt(j)
       if (fanFile) fanFile.sample()
     }
+    if (panelOpen) refreshT2Fans()
     recordThermal()
 
     var now = Date.now()
@@ -675,6 +702,49 @@ Item {
     onFileChanged: reload()
   }
 
+  // t2fanrd's config and pid file. A pid file outlives a killed daemon, so the
+  // process name behind the pid is checked as well. All three stay unloaded
+  // off Intel Macs.
+  FileView {
+    id: t2FanConfigFile
+    path: root.macPlatform === "intel" ? "/etc/t2fand.conf" : ""
+    watchChanges: false
+    printErrors: false
+    onLoaded: {
+      root.t2FanCurves = Model.parseT2FanConfig(text())
+      root.t2FanInstalled = true
+    }
+    onLoadFailed: {
+      root.t2FanCurves = ({})
+      root.t2FanInstalled = false
+    }
+  }
+
+  FileView {
+    id: t2FanPidFile
+    path: root.macPlatform === "intel" ? "/run/t2fand.pid" : ""
+    watchChanges: false
+    printErrors: false
+    onLoaded: {
+      var pid = String(text()).trim()
+      root.t2FanPid = /^[0-9]+$/.test(pid) ? pid : ""
+      if (root.t2FanPid === "") root.t2FanRunning = false
+    }
+    onLoadFailed: {
+      root.t2FanPid = ""
+      root.t2FanRunning = false
+    }
+  }
+
+  FileView {
+    id: t2FanCommFile
+    path: root.t2FanPid !== "" ? "/proc/" + root.t2FanPid + "/comm" : ""
+    watchChanges: false
+    printErrors: false
+    onLoaded: root.t2FanRunning = String(text()).trim() === "t2fanrd"
+    onLoadFailed: root.t2FanRunning = false
+  }
+
   // Authoritative one-shot daemon state, polled once per panel open and
   // after every action; RPMs and targets come from sysfs, not from here.
   Process {
@@ -730,6 +800,8 @@ Item {
         root.gpuGttTotalPath = discovered.gpuGttTotalPath
         root.gpuMemoryModel = discovered.gpuMemoryModel
         root.gpuPdev = discovered.gpuPdev
+        root.macPlatform = discovered.macPlatform
+        root.refreshT2Fans()
         root.diskDevices = discovered.devices
         root.diskSnapshot = null
         if (root.cpuTempPath !== "") temperatureFile.reload()
@@ -794,9 +866,9 @@ Item {
           var fanFile = fanFileViews.objectAt(h)
           if (fanFile) fanFile.sample()
         }
-        // An SMC hwmon machine may have the fan control helper installed:
-        // prime the daemon state (mode comes from the watched config file).
-        if ((specs.length > 0 || nextFanSpecs.length > 0) && !fanStatusProc.running) {
+        // Prime the fan control daemon's state, but only where its config file
+        // says the helper is installed: anywhere else this is a failed sudo.
+        if (root.fanCtlAvailable && !fanStatusProc.running) {
           fanStatusProc.running = true
         }
       }

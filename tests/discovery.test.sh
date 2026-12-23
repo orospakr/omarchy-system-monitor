@@ -45,8 +45,12 @@ hwmon_tree() { # <tree> <hwmon-dir> <driver-name>
   printf '%s\n' "$3" >"$work/$1/$2/name"
 }
 
+# The SMC driver is shared by Apple Silicon and Intel Macs and told apart by
+# architecture, so that is pinned rather than taken from the test machine.
+machine="aarch64"
 probe_hw() { # <tree>
-  OMARCHY_SYSMON_HWMON_ROOT="$work/$1" OMARCHY_SYSMON_DRM_ROOT="$work/no-cards" bash "$script"
+  OMARCHY_SYSMON_HWMON_ROOT="$work/$1" OMARCHY_SYSMON_DRM_ROOT="$work/no-cards" \
+    OMARCHY_SYSMON_MACHINE="$machine" bash "$script"
 }
 
 # Exact-line and key-absent checks compare in pure bash rather than piping
@@ -168,6 +172,9 @@ printf '47000\n' >"$work/coretemp/hwmon0/temp2_input"
 expect_line "coretemp package sensor" coretemp \
   "$(printf 'cpu_temp\t%s/hwmon0/temp1_input' "$work/coretemp")"
 expect_key_absent "coretemp emits no platform sensors" coretemp platform_sensor
+machine="x86_64"
+expect_key_absent "an ordinary x86 machine is no Mac" coretemp mac_platform
+machine="aarch64"
 
 echo "macsmc_hwmon - labelled temps and power rails become platform sensors"
 hwmon_tree macsmc hwmon2 macsmc_hwmon
@@ -189,14 +196,17 @@ expect_line "macsmc power rail keeps its label" macsmc \
 expect_line "macsmc fan record carries index, label and bounds" macsmc \
   "$(printf 'fan\t%s/hwmon2/fan1_input\t1\tFan 1\t1200\t5779' "$work/macsmc")"
 expect_key_absent "macsmc emits no cpu_temp (there is no package sensor)" macsmc cpu_temp
+expect_line "macsmc on aarch64 is Apple Silicon" macsmc "$(printf 'mac_platform\tasahi')"
 
-echo "macsmc alongside coretemp - both are reported, neither masks the other"
+echo "Intel Mac - macsmc_hwmon on x86_64, alongside coretemp"
+machine="x86_64"
 hwmon_tree mixed-hwmon hwmon0 coretemp
 printf 'Package id 0\n' >"$work/mixed-hwmon/hwmon0/temp1_label"
 printf '52000\n' >"$work/mixed-hwmon/hwmon0/temp1_input"
 hwmon_tree mixed-hwmon hwmon3 macsmc_hwmon
 printf 'WiFi/BT Module Temp\n' >"$work/mixed-hwmon/hwmon3/temp1_label"
 printf '45000\n' >"$work/mixed-hwmon/hwmon3/temp1_input"
+expect_line "macsmc on x86_64 is an Intel Mac, not Asahi" mixed-hwmon "$(printf 'mac_platform\tintel')"
 expect_line "mixed coretemp still wins cpu_temp" mixed-hwmon \
   "$(printf 'cpu_temp\t%s/hwmon0/temp1_input' "$work/mixed-hwmon")"
 expect_line "mixed macsmc still lists its sensors" mixed-hwmon \

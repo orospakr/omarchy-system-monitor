@@ -39,10 +39,23 @@ done
 # platform sensors: peripheral temperatures and power rails, including a
 # heatpipe power estimate that tracks the heat the SoC is dissipating. Those
 # are listed here so the panel can show every reading that does exist.
+#
+# The driver name alone does not mean Apple Silicon: a patch series carried by
+# T2 kernels moves Intel Macs from applesmc to macsmc_hwmon too, with or without
+# a T2 chip. Those have a CPU package sensor, name their sensors differently,
+# and have no asahi-fand, so the panel is told which kind of Mac this is. The
+# architecture settles it.
+machine="${OMARCHY_SYSMON_MACHINE:-$(uname -m)}"
+
 for hwmon in "$hwmon_root"/hwmon*; do
   [[ -r "$hwmon/name" ]] || continue
   IFS= read -r name <"$hwmon/name"
   [[ "$name" == "macsmc_hwmon" ]] || continue
+
+  case "$machine" in
+    aarch64|arm64) printf 'mac_platform\tasahi\n' ;;
+    x86_64) printf 'mac_platform\tintel\n' ;;
+  esac
 
   for input in "$hwmon"/temp*_input; do
     [[ -r "$input" ]] || continue

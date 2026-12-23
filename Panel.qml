@@ -360,31 +360,13 @@ Panel {
     return ""
   }
 
-  // Default SENSORS list stays short: heatpipe (drives HEAT + fans), the
-  // battery/charge thermal pair, and total system power. NAND / Wi-Fi /
-  // rail watts hide behind "show all" so the panel stays scannable.
+  // The default SENSORS list stays short so the panel stays scannable; which
+  // rows make it depends on the kind of Mac (see Model.primaryPlatformSensors).
   property bool showAllPlatformSensors: false
-
-  function isPrimaryPlatformSensor(sensor) {
-    if (!sensor) return false
-    var label = String(sensor.label || "").toLowerCase()
-    if (label.indexOf("heatpipe") >= 0) return true
-    if (label.indexOf("battery") >= 0) return true
-    if (label.indexOf("charge") >= 0) return true
-    if (label.indexOf("total system") >= 0) return true
-    return false
-  }
 
   function visiblePlatformSensors() {
     var all = metrics.platformSensors
-    if (root.showAllPlatformSensors) return all
-    var rows = []
-    for (var i = 0; i < all.length; i++) {
-      if (root.isPrimaryPlatformSensor(all[i])) rows.push(all[i])
-    }
-    // If nothing matched labels (unexpected SMC naming), fall back to all
-    // rather than an empty section.
-    return rows.length > 0 ? rows : all
+    return root.showAllPlatformSensors ? all : Model.primaryPlatformSensors(all, metrics.macPlatform)
   }
 
   function hiddenPlatformSensorCount() {
@@ -400,15 +382,30 @@ Panel {
   function fanRpmText(fan) {
     if (!fan || !isFinite(fan.rpm) || fan.rpm < 0) return "—"
     var text = Math.round(fan.rpm) + " RPM"
-    // The target only means something while the fan is in manual mode;
-    // under SMC control it is Apple's own request, not ours.
-    if (metrics.fansManual && isFinite(fan.target) && fan.target > 0) {
+    // The target only means something while a daemon is setting it; under SMC
+    // control it is Apple's own request, not ours.
+    if ((metrics.fansManual || metrics.t2FanRunning) && isFinite(fan.target) && fan.target > 0) {
       text += " · tgt " + Math.round(fan.target)
     }
     return text
   }
 
+  // The driver's RPM window, plus the temperatures t2fanrd ramps across it.
+  function fanRangeText(fan) {
+    if (!isFinite(fan.min) || !isFinite(fan.max)) return ""
+    var text = Math.round(fan.min) + "–" + Math.round(fan.max) + " RPM"
+    var curve = metrics.t2FanRunning ? metrics.t2FanCurves[fan.index] : undefined
+    if (!curve) return text
+    if (curve.full) return text + " · always full speed"
+    if (curve.low >= 0 && curve.high >= 0) text += " · ramps " + curve.low + "–" + curve.high + "°C"
+    return text
+  }
+
   function fansSummaryText() {
+    if (metrics.macPlatform === "intel") {
+      if (metrics.t2FanRunning) return "t2fanrd"
+      return metrics.t2FanInstalled ? "t2fanrd not running" : "monitor only"
+    }
     if (!metrics.fanCtlAvailable) return "monitor only"
     if (!metrics.fanControlUnlocked) return "locked · SMC auto"
     if (metrics.fanStatus && metrics.fanStatus.daemon && metrics.fanStatus.daemon.active !== true) return "daemon down"
@@ -576,7 +573,7 @@ Panel {
         var fan = metrics.fans[fanIndex]
         speeds.push(isFinite(fan.rpm) && fan.rpm >= 0 ? Math.round(fan.rpm) + " RPM" : "—")
       }
-      lines.push("Fans " + speeds.join(" / ") + (metrics.fansManual ? " · " + metrics.fanMode : " · SMC"))
+      lines.push("Fans " + speeds.join(" / ") + (metrics.fansManual ? " · " + metrics.fanMode : metrics.macPlatform === "intel" ? "" : " · SMC"))
     }
     lines.push("Load " + loadText() + (interfaceName !== "" ? " · " + interfaceName : ""))
     lines.push("Net ↓ " + formatRate(metrics.networkDownBps) + " ↑ " + formatRate(metrics.networkUpBps))
@@ -1011,10 +1008,11 @@ Panel {
                 }
               }
 
-              // ---------- Platform sensors (Apple Silicon) ----------
+              // ---------- Platform sensors (Macs) ----------
               // Asahi machines have no package sensor, but the SMC publishes
               // labelled peripheral temperatures and power rails. Default list
-              // is the useful few; "show all" reveals the rest.
+              // is the useful few; "show all" reveals the rest. Intel Macs have a
+              // package sensor and publish the same kind of list beside it.
               Column {
                 width: parent.width
                 spacing: Style.space(6)
@@ -1096,15 +1094,17 @@ Panel {
                 }
               }
 
-              // ---------- Fans (Apple Silicon) ----------
+              // ---------- Fans (Macs) ----------
               // Macs Fan Control-style: live RPMs plus the preset selector.
               // Auto hands the fans back to the SMC's own curve; the others
               // run in the asahi-fand daemon following heatpipe power.
+              // On a T2 Mac t2fanrd runs the fans, so the section reports its
+              // speeds, targets and ramp and offers no presets.
               // Hidden without the SMC hwmon device.
               Column {
                 width: parent.width
                 spacing: Style.space(6)
-                visible: metrics.hasPlatformSensors
+                visible: metrics.macPlatform === "intel" ? metrics.fans.length > 0 : metrics.hasPlatformSensors
 
                 SectionHeading {
                   title: "FANS"
@@ -1118,8 +1118,7 @@ Panel {
                     required property var modelData
                     label: modelData.label
                     rpmText: root.fanRpmText(modelData)
-                    rangeText: (isFinite(modelData.min) && isFinite(modelData.max)
-                      ? Math.round(modelData.min) + "–" + Math.round(modelData.max) + " RPM" : "")
+                    rangeText: root.fanRangeText(modelData)
                     manual: metrics.fansManual
                   }
                 }
@@ -1138,7 +1137,7 @@ Panel {
                 // Helper missing: sensors keep working, control just isn't
                 // possible. Point at the README rather than a dead button.
                 Text {
-                  visible: !metrics.fanCtlAvailable
+                  visible: metrics.macPlatform === "asahi" && !metrics.fanCtlAvailable
                   width: parent.width
                   text: "Fan control requires the asahi-fanctl helper (see README)"
                   textFormat: Text.PlainText
@@ -1842,7 +1841,11 @@ Panel {
         color: root.foreground
         font.family: root.fontFamily
         font.pixelSize: Style.font.bodySmall
+        // Intel Macs publish labels wider than the panel.
+        elide: Text.ElideRight
         anchors.left: parent.left
+        anchors.right: sensorValue.left
+        anchors.rightMargin: Style.space(8)
         anchors.verticalCenter: parent.verticalCenter
       }
 

@@ -2,6 +2,22 @@
 
 All notable changes to this project will be documented in this file.
 
+## 1.7.1 - 2026-12-23 (orospakr fork)
+
+- Intel Macs are no longer taken for Apple Silicon. T2 kernels now drive the SMC
+  with the same `macsmc_hwmon` driver as Asahi, and its name was all the panel
+  went by; the architecture now tells them apart. On an Intel Mac:
+  - The FANS section no longer asks for the `asahi-fanctl` helper. It shows
+    whether `t2fanrd` is running the fans, their speeds and targets, and the
+    temperatures it ramps between
+  - SENSORS opens on memory, SSD, chipset, power supply and package power
+    instead of the "Heatpipe" and "Battery" targets and limits an iMac Pro
+    also publishes. "Show all sensors" still lists everything
+  - A 400 W heatpipe target is no longer read as the machine's heat output
+- Long sensor labels are cut short instead of running into their values
+- The panel only calls `sudo asahi-fanctl` where the helper's config exists,
+  which ends a failed `sudo` at every start on Macs without it
+
 ## 1.7.0 - 2026-12-21 (orospakr fork)
 
 - GPU memory follows the kind of GPU. A discrete card keeps its VRAM tile. On

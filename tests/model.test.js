@@ -80,6 +80,7 @@ test("discovery parser maps sensor probe output into runtime paths", () => {
     gpuMemoryModel: "",
     gpuPdev: "",
     devices: ["nvme0n1", "sda"],
+    macPlatform: "",
     platformSensors: [],
     fans: []
   })
@@ -200,6 +201,50 @@ test("discovery parser captures macsmc platform sensors with kind and label", ()
   ])
 })
 
+test("discovery parser tells Apple Silicon from an Intel Mac", () => {
+  assert.equal(Model.parseDiscovery("mac_platform\tasahi").macPlatform, "asahi")
+  assert.equal(Model.parseDiscovery("mac_platform\tintel").macPlatform, "intel")
+  assert.equal(Model.parseDiscovery("mac_platform\tother").macPlatform, "")
+})
+
+test("the short sensor list follows the kind of Mac", () => {
+  // Labels as an iMac Pro publishes them: targets and "Battery" rails on a
+  // desktop are what the Asahi name matching used to pick out here.
+  const imac = [
+    { label: "Memory Proximity Temperature (TM0P)", kind: "temp", value: 34.8 },
+    { label: "DIMM 0 Proximity Raw Temperature (TM0p)", kind: "temp", value: 34.7 },
+    { label: "Heatpipe Average Target (PZ0E)", kind: "power", value: 400 },
+    { label: "Battery Target (PZ4E)", kind: "power", value: 490 },
+    { label: "System Total, 1 s Delayed (PSTR)", kind: "power", value: 64.8 }
+  ]
+  assert.deepEqual(Model.primaryPlatformSensors(imac, "intel"), [
+    { label: "Memory", kind: "temp", value: 34.8 },
+    { label: "System total", kind: "power", value: 64.8 }
+  ])
+  const asahi = [
+    { label: "NAND Flash Temperature", kind: "temp", value: 38 },
+    { label: "Battery Hotspot", kind: "temp", value: 30 },
+    { label: "Heatpipe Power", kind: "power", value: 6 },
+    { label: "Total System Power", kind: "power", value: 12 }
+  ]
+  assert.deepEqual(Model.primaryPlatformSensors(asahi, "asahi"), asahi.slice(1))
+  // Nothing recognised: everything, not an empty section.
+  assert.deepEqual(Model.primaryPlatformSensors(asahi, "intel"), asahi)
+})
+
+test("t2fanrd config parser reads each fan's ramp", () => {
+  const raw = [
+    "[Fan1]", "low_temp=55", "high_temp=80", "speed_curve=linear", "always_full_speed=false", "",
+    "[Fan2]", "low_temp = 50", "high_temp = hot", "always_full_speed = true", "",
+    "[Other]", "low_temp=1"
+  ].join("\n")
+  assert.deepEqual(Model.parseT2FanConfig(raw), {
+    1: { low: 55, high: 80, full: false },
+    2: { low: 50, high: -1, full: true }
+  })
+  assert.deepEqual(Model.parseT2FanConfig(""), {})
+})
+
 test("platform sensor values follow the hwmon ABI scale and reject junk", () => {
   assert.equal(Model.parseSensorValue("38500", "temp"), 38.5)
   assert.equal(Model.parseSensorValue("29970000", "power"), 29.97)
@@ -301,7 +346,7 @@ test("manifest describes a public bar widget with configurable thresholds", () =
   const manifest = JSON.parse(fs.readFileSync(path.join(root, "manifest.json"), "utf8"))
   assert.equal(manifest.schemaVersion, 1)
   assert.equal(manifest.id, "harshith.system-monitor")
-  assert.equal(manifest.version, "1.7.0")
+  assert.equal(manifest.version, "1.7.1")
   assert.equal(manifest.license, "MIT")
   assert.equal(manifest.homepage, "https://github.com/orospakr/omarchy-system-monitor")
   assert.equal(manifest.barWidget.defaultSection, "right")

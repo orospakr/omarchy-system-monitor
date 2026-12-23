@@ -150,6 +150,7 @@ function parseDiscovery(raw) {
     gpuMemoryModel: "",
     gpuPdev: "",
     devices: [],
+    macPlatform: "",
     platformSensors: [],
     fans: []
   }
@@ -168,6 +169,7 @@ function parseDiscovery(raw) {
     else if (key === "gpu_gtt_total") result.gpuGttTotalPath = value
     else if (key === "gpu_memory_model" && (value === "discrete" || value === "unified")) result.gpuMemoryModel = value
     else if (key === "gpu_pdev") result.gpuPdev = value
+    else if (key === "mac_platform" && (value === "asahi" || value === "intel")) result.macPlatform = value
     else if (key === "disk" && value !== "") result.devices.push(value)
     else if (key === "platform_sensor" && value !== "") {
       // "path\tkind\tlabel": the label is everything past the second field,
@@ -302,6 +304,69 @@ function parseSensorValue(raw, kind) {
   return kind === "power" ? value / 1000000 : value / 1000
 }
 
+// The short sensor list on an Intel Mac. Its SMC publishes well over a hundred
+// readings, most of them raw/filtered/cooked variants of each other or power
+// targets and throttle limits, and labels each with its SMC key in brackets:
+// "Memory Proximity Temperature (TM0P)". These are the ones worth a glance
+// that the CPU and GPU tiles do not already show, with names short enough for
+// a row.
+var INTEL_PRIMARY_SENSORS = [
+  { key: "TM0P", label: "Memory" },
+  { key: "TH0X", label: "SSD" },
+  { key: "TPCD", label: "Chipset" },
+  { key: "Tp2H", label: "Power supply" },
+  { key: "PCPR", label: "CPU package" },
+  { key: "PGPR", label: "GPU package" },
+  { key: "PSTR", label: "System total" }
+]
+
+// The sensors shown before "Show all": a few useful rows per kind of Mac, or
+// everything when no label is recognised, rather than an empty section.
+function primaryPlatformSensors(sensors, macPlatform) {
+  var rows = []
+  if (macPlatform === "intel") {
+    INTEL_PRIMARY_SENSORS.forEach(function(wanted) {
+      for (var i = 0; i < sensors.length; i++) {
+        if (String(sensors[i].label || "").slice(-6) !== "(" + wanted.key + ")") continue
+        rows.push({ label: wanted.label, kind: sensors[i].kind, value: sensors[i].value })
+        return
+      }
+    })
+  } else {
+    rows = sensors.filter(function(sensor) {
+      return /heatpipe|battery|charge|total system/i.test(String(sensor.label || ""))
+    })
+  }
+  return rows.length > 0 ? rows : sensors
+}
+
+// /etc/t2fand.conf: one [FanN] section per fan, N counting from 1 like the
+// hwmon fan index. Returns { "1": { low, high, full } } with the temperatures
+// between which t2fanrd ramps the fan from its minimum to its maximum.
+function parseT2FanConfig(raw) {
+  var fans = ({})
+  var current = null
+  var lines = String(raw || "").split("\n")
+  for (var i = 0; i < lines.length; i++) {
+    var line = lines[i].trim()
+    var section = line.match(/^\[(.*)\]$/)
+    if (section) {
+      var fan = section[1].match(/^Fan([0-9]+)$/)
+      current = fan ? { low: -1, high: -1, full: false } : null
+      if (fan) fans[fan[1]] = current
+      continue
+    }
+    var separator = line.indexOf("=")
+    if (!current || separator < 0) continue
+    var key = line.slice(0, separator).trim()
+    var value = line.slice(separator + 1).trim()
+    if (key === "low_temp" && /^[0-9]+$/.test(value)) current.low = Number(value)
+    else if (key === "high_temp" && /^[0-9]+$/.test(value)) current.high = Number(value)
+    else if (key === "always_full_speed") current.full = value === "true"
+  }
+  return fans
+}
+
 // On-disk filesystem types worth a capacity row. An allowlist keeps the ever-
 // growing set of pseudo filesystems (tmpfs, overlay, squashfs, cgroup, and so
 // on) out without having to name each one; `df -l` already drops network
@@ -392,6 +457,8 @@ if (typeof module !== "undefined" && module.exports) {
     parseByteCount: parseByteCount,
     gpuMemoryReading: gpuMemoryReading,
     parseSensorValue: parseSensorValue,
+    primaryPlatformSensors: primaryPlatformSensors,
+    parseT2FanConfig: parseT2FanConfig,
     parseFilesystems: parseFilesystems,
     peakValue: peakValue,
     maximumPercent: maximumPercent,
