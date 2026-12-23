@@ -11,8 +11,9 @@ background daemon or telemetry service.
 > [!NOTE]
 > This is [orospakr](https://github.com/orospakr)'s fork of
 > [Harshith292002/omarchy-system-monitor](https://github.com/Harshith292002/omarchy-system-monitor).
-> It adds [drill-down pages](#drill-down-pages): click the CPU, Memory, GPU,
-> or GPU memory tile to see the processes behind the number. It also shows
+> It adds [drill-down pages](#drill-down-pages): click a tile to see the
+> processes or sensors behind the number. It keeps a week of
+> [graph history](#graph-history), and it shows
 > [GPU memory](#gpu-memory-discrete-and-unified) the way each kind of GPU
 > actually uses it: VRAM on a discrete card, a share of system RAM on an
 > integrated one. The plugin id is
@@ -28,7 +29,9 @@ background daemon or telemetry service.
 - Adaptive bar widget that can show CPU, memory, GPU, or both
 - Expandable dashboard for CPU, RAM, temperature, load, and uptime
 - Drill-down pages: the CPU, Memory, GPU, and GPU memory tiles slide in a
-  page listing the processes behind each number
+  page listing the processes behind each number; the temperature tiles list
+  every sensor in the machine, or the GPU's power, clocks, and sensors
+- Graphs over 5 minutes, 1 hour, 1 day, or 1 week, saved across restarts
 - GPU memory shown per kind of GPU: VRAM on a discrete card; on an AMD APU,
   Intel iGPU, or Apple Silicon, the share of system RAM the GPU holds, with
   the driver's cap marked on the meter
@@ -42,7 +45,7 @@ background daemon or telemetry service.
 - Bar `Temp` mode: heatpipe watts on Asahi (`HEAT`), package °C elsewhere
   (`TEMP`); never selected by Adaptive
 - GPU utilization, temperature, and memory, with per-sensor vendor fallbacks
-- Two-minute CPU, memory, and GPU history with per-core utilization
+- CPU, memory, and GPU history with per-core utilization
 - Mirrored network throughput history on a shared scale
 - Automatic disk discovery with live read and write rates
 - Root, swap, and every mounted local disk in one capacity section, discovered automatically
@@ -55,14 +58,15 @@ background daemon or telemetry service.
 
 ## Drill-down pages
 
-The CPU, Memory, GPU, and GPU memory (VRAM or GPU MEM) tiles carry a `›`. Click one (or move the
-cursor onto it with the arrow keys and press `Enter`) and its page slides in
-over the dashboard: the live reading, its two-minute history, and the twelve
-processes that account for it. The back button, `Esc`, `←` or `Backspace`
-slides back.
+Every tile carries a `›`. Click one (or move the cursor onto it with the
+arrow keys and press `Enter`) and its page slides in over the dashboard: the
+live reading, its [history](#graph-history), and what is behind it. For CPU,
+Memory, GPU, and GPU memory that is the twelve processes that account for it;
+for the temperatures it is the sensors. The back button, `Esc`, `←` or
+`Backspace` slides back.
 
 <p align="center">
-  <img src="docs/screenshots/drilldown-tiles.png" alt="The dashboard's tile rows: CPU, Memory, GPU and GPU MEM tiles each show a chevron marking them as clickable; the temperature tiles do not. GPU MEM reads 8% of RAM, with a tick on its meter where the driver's cap falls" width="459">
+  <img src="docs/screenshots/drilldown-tiles.png" alt="The dashboard's tile rows: CPU, Memory, Temp, GPU, GPU Temp and GPU MEM tiles each show a chevron marking them as clickable. GPU MEM has a tick on its meter where the driver's cap falls" width="380">
 </p>
 
 <table>
@@ -74,7 +78,13 @@ slides back.
     <td valign="top"><img src="docs/screenshots/drilldown-gpu.png" alt="GPU page: card load, temperature and shared memory, history, and the processes keeping the GPU busy" width="380"></td>
     <td valign="top"><img src="docs/screenshots/drilldown-gpu-memory.png" alt="GPU Memory page on an AMD APU, tagged UNIFIED: GPU memory as a share of all RAM with the driver's cap, history, and the processes holding the most VRAM plus GTT" width="380"></td>
   </tr>
+  <tr>
+    <td valign="top"><img src="docs/screenshots/drilldown-temperature.png" alt="Temperature page: a week of CPU package temperature with gaps where the machine was off, then every sensor grouped by device, with the limit beside those that publish one" width="380"></td>
+    <td valign="top"><img src="docs/screenshots/drilldown-gpu-temperature.png" alt="GPU Temperature page: a day of history, then package power, clocks, voltage, performance level and the GPU's sensors" width="380"></td>
+  </tr>
 </table>
+
+<p align="center"><sub>The history in the two temperature pages is sample data.</sub></p>
 
 | Page | Ranked by |
 | --- | --- |
@@ -82,6 +92,13 @@ slides back.
 | Memory | Resident memory (RSS) |
 | GPU | The process's busiest GPU engine over the last sample, so video decode counts as well as graphics |
 | VRAM / GPU Memory | Resident GPU memory: VRAM on a discrete card; VRAM plus GTT on an AMD APU; every memory region the driver reports elsewhere |
+
+The other two pages list readings rather than processes:
+
+| Page | Lists |
+| --- | --- |
+| Temperature (Heat on Asahi) | Every temperature in `/sys/class/hwmon`, grouped by device: CPU, GPU, SSD, network, and on a Mac the SMC's. A sensor's own critical limit is shown and colors its meter, where it publishes one. Empty slots, and SMC keys that are margins rather than temperatures, are left out |
+| GPU Temperature | The card's power against its cap, core and memory clocks, voltage, fan, PCIe link, and performance level, whichever it publishes, then its own temperature sensors. On an APU the power figure covers the whole package, CPU included |
 
 Kernel threads are shown in brackets. The GPU and GPU memory pages read DRM
 `fdinfo`, which the kernel only shows for processes you own; that covers
@@ -92,8 +109,40 @@ need not add up.
 Process lists cost nothing until a page is on screen. While one is, the
 panel takes one snapshot per open-refresh interval (2 s by default): a single
 read of every `/proc/<pid>/stat` for CPU and memory, plus the `fdinfo` of
-GPU file descriptors on the GPU and GPU memory pages. Closing the page or the
-panel stops it.
+GPU file descriptors on the GPU and GPU memory pages. The temperature pages
+read their sensors at the same interval. Closing the page or the panel stops
+it.
+
+## Graph history
+
+Every graph has a small `5m` `1h` `1d` `1w` control. They move together, so
+two graphs on screen always cover the same stretch of time; the keys `1` to
+`4` do the same. Lines break where nothing was recorded because the machine
+was off or asleep.
+
+| Range | One point per | Kept as |
+| --- | --- | --- |
+| 5 minutes | sample | in memory |
+| 1 hour | 30 seconds | average |
+| 1 day | 5 minutes | average, and the highest 30 seconds |
+| 1 week | 30 minutes | average, and the highest 30 seconds |
+
+On a drill-down page the faint band above the line is that highest reading, so
+a short spike still shows on a week's graph.
+
+CPU, memory, GPU, GPU memory, both temperatures, and network throughput are
+saved in `~/.local/state/harshith.system-monitor/history` (or under
+`$XDG_STATE_HOME`), one tab-separated file per UTC day, readable only by you.
+Files older than a week are deleted. A day is about 160 KB.
+
+Recording adds no wakeups. It runs off the samples the widget already takes,
+averages them into 30-second rows, and appends ten rows at a time, so there is
+one small write every five minutes and no forced sync. A normal shell restart
+saves what is still in memory; a crash or power cut loses up to five minutes.
+
+Where the driver has no memory counters (Intel iGPUs, Apple Silicon), GPU
+memory is only recorded while the panel is open, because reading it means
+scanning every process.
 
 ## GPU memory: discrete and unified
 
@@ -151,7 +200,8 @@ omarchy restart shell
 | Left-click | Open or close the dashboard |
 | Right-click | Cycle `Adaptive` → `CPU` → `Memory` → `Both` → `Icon` (`GPU` is added to the cycle automatically when a card publishes a utilization counter) |
 | Middle-click | Open `btop` |
-| Click a tile with a `›` (CPU, Memory, GPU, VRAM or GPU MEM) | Slide in that metric's page: its live reading, its two-minute history, and the processes behind it |
+| Click a tile | Slide in that metric's page: its live reading, its history, and the processes or sensors behind it |
+| `5m` `1h` `1d` `1w` beside a graph, or `1`–`4` | Set the time range of every graph |
 | `Esc`, `←` or `Backspace` on a page | Back to the dashboard (`Esc` on the dashboard closes it) |
 | `R` while open | Refresh metrics now |
 | `B` while open | Open `btop` |
@@ -160,7 +210,8 @@ Arrow keys move the cursor across the drill-down tiles and the action row;
 `Enter` opens the highlighted one. A keybind can open a page directly:
 
 ```sh
-omarchy-shell harshith.system-monitor drill cpu   # or memory, gpu, vram (the GPU memory page)
+omarchy-shell harshith.system-monitor drill cpu   # or memory, temp, gpu, gputemp, vram (the GPU memory page)
+omarchy-shell harshith.system-monitor range 1d    # or 5m, 1h, 1w
 ```
 
 Adaptive mode displays whichever of CPU or memory is currently under more
@@ -178,6 +229,7 @@ pressure. Warning and critical colors follow the active Omarchy theme.
 | Platform sensors and fans (Apple Silicon and Intel Macs) | `/sys/class/hwmon` (`macsmc_hwmon` labelled temps, power rails and fans) |
 | Fan daemon (T2 Macs) | `/etc/t2fand.conf`, `/run/t2fand.pid` |
 | GPU load, temperature, and memory | `/sys/class/drm/card*/device` (`gpu_busy_percent`, `hwmon`, `mem_info_vram_*`, `mem_info_gtt_*`); DRM `fdinfo` for unified GPUs without memory counters |
+| Temperature pages | every `/sys/class/hwmon/*/temp*_input`; the GPU's `power1_*`, `freq*`, `in0`, `fan1`, `pp_dpm_*`, and `current_link_*` |
 | Filesystem capacity | `df -P -k -l -T` |
 | Processes (drill-down pages only) | `/proc/<pid>/stat` for CPU (share of one thread, like `top`) and resident memory; DRM `fdinfo` of each GPU file descriptor for per-process GPU engine time and resident GPU memory |
 
@@ -268,7 +320,7 @@ simply explains that control is unavailable.
 The presets are deliberately far apart — Quiet and Boost differ by more
 than 1200 RPM at idle. Live RPM rows show the effect of a preset change
 immediately. The sensors section charts the thermal headline (heatpipe
-watts on Asahi, package temperature elsewhere) over a two-minute window.
+watts on Asahi, package temperature elsewhere) over the chosen time range.
 
 ### Heatpipe power (definition)
 
@@ -322,7 +374,9 @@ omarchy plugin remove harshith.system-monitor --yes
 ```
 
 Removing the plugin removes its widget and checkout. It does not change system
-packages or files outside Omarchy's plugin configuration.
+packages or files outside Omarchy's plugin configuration. The saved graph
+history stays behind; delete it with
+`rm -r ~/.local/state/harshith.system-monitor`.
 
 ## Dependencies and privacy
 
@@ -331,10 +385,11 @@ There are no third-party packages or services to install. The plugin uses
 drill-down pages, all part of a standard Omarchy installation. `btop` is
 optional and is only launched when you request it.
 
-All monitoring stays on-device. The plugin does not use the network, write a
-metrics database, collect credentials, or send telemetry. Its only persistent
-state is the widget configuration managed by Omarchy in
-`~/.config/omarchy/shell.json`.
+All monitoring stays on-device. The plugin does not use the network, collect
+credentials, or send telemetry. It keeps two things on disk: the widget
+configuration managed by Omarchy in `~/.config/omarchy/shell.json`, and a week
+of [graph history](#graph-history), which holds readings only, never process
+names.
 
 ## Development
 

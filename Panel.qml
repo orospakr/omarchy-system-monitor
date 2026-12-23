@@ -4,6 +4,7 @@ import Quickshell
 import Quickshell.Io
 import qs.Commons
 import qs.Ui
+import "History.js" as History
 import "Metrics.js" as Model
 
 Panel {
@@ -62,12 +63,16 @@ Panel {
   property bool cursorActive: false
   property int selectedIndex: 0
   readonly property var cursorTargets: {
-    var targets = ["cpu", "memory"]
+    var targets = ["cpu", "memory", "temp"]
     if (hasGpuUsage) targets.push("gpu")
+    if (hasGpuTemperature) targets.push("gputemp")
     if (hasGpuMemory) targets.push("vram")
     targets.push("barMode", "btop")
     return targets
   }
+  readonly property var routes: ["cpu", "memory", "temp", "gpu", "gputemp", "vram"]
+  // The pages that list processes; the temperature pages list sensors.
+  readonly property var processRoutes: ["cpu", "memory", "gpu", "vram"]
   readonly property int actionCount: cursorTargets.length
   readonly property string cursorKey: cursorActive ? (cursorTargets[selectedIndex] || "") : ""
 
@@ -617,6 +622,8 @@ Panel {
     if (route === "memory") return "Memory"
     if (route === "gpu") return "GPU"
     if (route === "vram") return gpuMemoryUnified ? "GPU Memory" : "VRAM"
+    if (route === "temp") return metrics.thermalIsWatts ? "Heat" : "Temperature"
+    if (route === "gputemp") return "GPU Temperature"
     return ""
   }
 
@@ -631,6 +638,8 @@ Panel {
     if (route === "memory") return percent(metrics.memoryPercent)
     if (route === "gpu") return percent(metrics.gpuPercent)
     if (route === "vram") return percent(gpuMemoryPercent())
+    if (route === "temp") return thermalTileValue()
+    if (route === "gputemp") return gpuTemperatureText()
     return ""
   }
 
@@ -640,6 +649,8 @@ Panel {
       : route === "gpu" ? metrics.gpuPercent
       : -1
     if (route === "vram") return gpuMemoryAlarming()
+    if (route === "temp") return thermalTileAlarming()
+    if (route === "gputemp") return metrics.gpuTemperature >= 95
     return value >= criticalThreshold
   }
 
@@ -663,15 +674,64 @@ Panel {
       return parts.join(" · ")
     }
     if (route === "vram") return gpuMemorySummary()
+    if (route === "temp") {
+      if (metrics.thermalIsWatts) return "Heatpipe power"
+      if (metrics.cpuTemperature >= 0) return "CPU package"
+      var source = temperatureSourceLabel()
+      return source !== "" ? "Warmest: " + source : "No CPU sensor"
+    }
+    if (route === "gputemp") {
+      var gpuParts = []
+      if (hasGpuUsage) gpuParts.push(percent(metrics.gpuPercent) + " busy")
+      if (hasGpuMemory) {
+        gpuParts.push(gpuMemoryUnified
+          ? formatBytes(gpuMemory.used) + " of shared RAM"
+          : gpuMemoryDetail() + " VRAM")
+      }
+      return gpuParts.join(" · ")
+    }
     return ""
   }
 
-  function routeHistory(route) {
-    if (route === "cpu") return metrics.cpuHistory
-    if (route === "memory") return metrics.memoryHistory
-    if (route === "gpu") return metrics.gpuHistory
-    if (route === "vram") return metrics.gpuMemoryHistory
-    return []
+  function routeSeries(route) {
+    if (route === "vram") return "gpumem"
+    if (route === "temp") return metrics.thermalSeries
+    return route
+  }
+
+  // The vertical scale of a page's graph. Percentages always run 0 to 100.
+  // Temperatures use the same band as the tile meters, stretched if a reading
+  // went past it, and watts at least the HEAT meter's ceiling.
+  function routeScale(route, peak) {
+    if (route === "temp" && metrics.thermalIsWatts) {
+      var watts = Math.max(heatCeilingW, Math.ceil(peak / 10) * 10)
+      return { minimum: 0, maximum: watts, top: watts + " W", bottom: "" }
+    }
+    if (route === "temp" || route === "gputemp") {
+      var ceiling = Math.max(temperatureCeiling, Math.ceil(peak / 10) * 10)
+      return { minimum: temperatureFloor, maximum: ceiling, top: ceiling + "°C", bottom: temperatureFloor + "°C" }
+    }
+    return { minimum: 0, maximum: 100, top: "100%", bottom: "" }
+  }
+
+  function routeReading(route, value) {
+    if (route === "temp" && metrics.thermalIsWatts) return value.toFixed(1) + " W"
+    if (route === "temp" || route === "gputemp") return Math.round(value) + "°C"
+    return percent(value)
+  }
+
+  function graphSummary(route, summary) {
+    if (summary.peak < 0) return ""
+    return "avg " + routeReading(route, summary.average) + " · peak " + routeReading(route, summary.peak)
+  }
+
+  function tickText(time) {
+    return Qt.formatDateTime(new Date(time), HistoryStore.range === "1w" ? "ddd" : "HH:mm")
+  }
+
+  // Colour follows the sensor's own limit where it publishes one.
+  function sensorColor(value, limit) {
+    return limit > 0 ? levelColor(value, limit - 10, limit) : levelColor(value, 85, 95)
   }
 
   function routeListHeading(route) {
@@ -752,7 +812,7 @@ Panel {
   // Samples only while a drill-down page is the one on screen.
   Processes {
     id: procs
-    mode: root.opened ? root.currentRoute : ""
+    mode: root.opened && root.processRoutes.indexOf(root.currentRoute) >= 0 ? root.currentRoute : ""
     intervalMs: metrics.openRefreshMs
     rowLimit: 12
     pdev: metrics.gpuPdev
@@ -764,6 +824,16 @@ Panel {
       : null
   }
 
+  // The same for the temperature pages.
+  Sensors {
+    id: sensors
+    mode: root.opened && (root.currentRoute === "temp" || root.currentRoute === "gputemp") ? root.currentRoute : ""
+    intervalMs: metrics.openRefreshMs
+    pdev: metrics.gpuPdev
+    unified: root.gpuMemoryUnified
+    script: metrics.pluginPath + "/read-sensors.sh"
+  }
+
   IpcHandler {
     target: root.ipcTarget
     function open(): void { root.open() }
@@ -771,11 +841,17 @@ Panel {
     function show(): void { root.open() }
     function hide(): void { root.close() }
     function toggle(): void { root.toggle() }
-    function refresh(): string { metrics.sample(); procs.sample(); return "ok" }
-    // Open straight onto a drill-down: cpu, memory, gpu or vram.
+    function refresh(): string { metrics.sample(); procs.sample(); sensors.sample(); return "ok" }
+    // Set every graph's time range: 5m, 1h, 1d or 1w.
+    function range(value: string): string {
+      if (!History.RANGES.some(function(entry) { return entry.value === value })) return "unknown range"
+      HistoryStore.range = value
+      return "ok"
+    }
+    // Open straight onto a drill-down: cpu, memory, temp, gpu, gputemp or vram.
     function drill(route: string): string {
       var target = String(route || "").toLowerCase()
-      if (["cpu", "memory", "gpu", "vram"].indexOf(target) < 0) return "unknown route"
+      if (root.routes.indexOf(target) < 0) return "unknown route"
       if (!root.opened) root.open()
       Qt.callLater(function() {
         root.resetNav()
@@ -835,7 +911,7 @@ Panel {
     // height change, so a push grows or shrinks the card as the page slides.
     contentHeight: root.navDepth > 0
       ? panel.fittedContentHeight(root.detailContentHeight, Style.space(640))
-      : panel.fittedContentHeight(panelColumn.implicitHeight, Style.space(600 + metrics.extraFilesystems.length * 40 + (metrics.hasPlatformSensors ? metrics.platformSensors.length * 40 + (metrics.fanMode === "custom" ? 400 : 300) : 0)))
+      : panel.fittedContentHeight(panelColumn.implicitHeight, Style.space(700 + metrics.extraFilesystems.length * 40 + (metrics.hasPlatformSensors ? metrics.platformSensors.length * 40 + (metrics.fanMode === "custom" ? 400 : 300) : 0)))
 
     PanelKeyCatcher {
       id: keyCatcher
@@ -853,7 +929,8 @@ Panel {
       }
       onActivateRequested: if (root.navDepth === 0 && root.cursorActive) root.activateCursor()
       onTextKey: function(text) {
-        if (text === "r" || text === "R") { metrics.sample(); procs.sample() }
+        if (text === "r" || text === "R") { metrics.sample(); procs.sample(); sensors.sample() }
+        else if (/^[1-4]$/.test(text)) HistoryStore.range = History.RANGES[Number(text) - 1].value
         else if (text === "b" || text === "B") root.launchBtop()
         else if (text === "\b") root.popRoute()
       }
@@ -952,6 +1029,7 @@ Panel {
                 StatTile {
                   width: (parent.width - parent.spacing * 2) / 3
                   title: root.thermalTileTitle()
+                  route: "temp"
                   value: root.thermalTileValue()
                   detail: root.thermalTileDetail()
                   meter: root.thermalTileMeter()
@@ -986,6 +1064,7 @@ Panel {
                   visible: root.hasGpuTemperature
                   width: root.gpuTileWidth(parent.width, parent.spacing)
                   title: "GPU TEMP"
+                  route: "gputemp"
                   value: root.gpuTemperatureText()
                   detail: root.gpuTemperatureDetail()
                   meter: root.gpuTemperatureMeter()
@@ -1021,23 +1100,25 @@ Panel {
                 SectionHeading {
                   title: "SENSORS"
                   value: root.sensorSummaryText()
+                  hasRange: thermalChart.visible
                 }
 
                 // Thermal headline over time — the same value the HEAT tile
                 // carries (heatpipe watts here, package temperature elsewhere),
                 // peak-scaled like the network chart.
                 Item {
+                  id: thermalChart
+                  readonly property var points: metrics.history(metrics.thermalSeries)
+                  readonly property real peak: History.summarize(points).peak
+
                   width: parent.width
                   height: Style.space(54)
-                  visible: metrics.thermalHistory.length > 1
+                  visible: points.length > 1
 
-                  Sparkline {
+                  HistoryGraph {
                     anchors.fill: parent
-                    points: metrics.thermalHistory
-                    lineColor: root.accent
-                    fillColor: Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.16)
-                    gridColor: root.chartGrid
-                    fixedMaximum: Math.max(metrics.thermalPeak, 0.001)
+                    points: thermalChart.points
+                    fixedMaximum: Math.max(thermalChart.peak, 0.001)
                   }
 
                   Text {
@@ -1056,10 +1137,10 @@ Panel {
                   Text {
                     anchors.right: parent.right
                     anchors.top: parent.top
-                    text: metrics.thermalPeak > 0
-                      ? "peak " + (metrics.thermalPeak >= 100
-                          ? Math.round(metrics.thermalPeak)
-                          : metrics.thermalPeak.toFixed(1)) + " " + metrics.thermalHeadlineUnit
+                    text: thermalChart.peak > 0
+                      ? "peak " + (thermalChart.peak >= 100
+                          ? Math.round(thermalChart.peak)
+                          : thermalChart.peak.toFixed(1)) + " " + metrics.thermalHeadlineUnit
                       : ""
                     textFormat: Text.PlainText
                     color: root.muted
@@ -1277,26 +1358,23 @@ Panel {
 
                 SectionHeading {
                   title: root.hasGpuUsage ? "CPU, MEMORY & GPU" : "CPU & MEMORY"
-                  value: "2 MIN"
+                  hasRange: true
                 }
 
                 Item {
                   width: parent.width
                   height: Style.space(70)
 
-                  Sparkline {
+                  HistoryGraph {
                     anchors.fill: parent
-                    points: metrics.cpuHistory
-                    lineColor: root.accent
-                    fillColor: Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.16)
-                    gridColor: root.chartGrid
+                    points: metrics.history("cpu")
                     gridLevels: [0.25, 0.5, 0.75]
                     fixedMaximum: 100
                   }
 
-                  Sparkline {
+                  HistoryGraph {
                     anchors.fill: parent
-                    points: metrics.memoryHistory
+                    points: metrics.history("memory")
                     lineColor: root.secondary
                     fillColor: "transparent"
                     dashed: true
@@ -1304,10 +1382,10 @@ Panel {
                     fixedMaximum: 100
                   }
 
-                  Sparkline {
+                  HistoryGraph {
                     anchors.fill: parent
                     visible: root.hasGpuUsage
-                    points: metrics.gpuHistory
+                    points: metrics.history("gpu")
                     lineColor: root.warningColor
                     fillColor: "transparent"
                     lineWidth: 1.2
@@ -1411,9 +1489,8 @@ Panel {
                   title: metrics.activeInterface !== "" ? "NET · " + metrics.activeInterface : "NET"
                   downValue: metrics.networkDownBps
                   upValue: metrics.networkUpBps
-                  downPoints: metrics.networkDownHistory
-                  upPoints: metrics.networkUpHistory
-                  peak: metrics.networkPeak
+                  downPoints: metrics.history("netdown")
+                  upPoints: metrics.history("netup")
                 }
 
                 // Disk gets a single readout line. Its history is the least
@@ -1559,9 +1636,18 @@ Panel {
   component SectionHeading: Item {
     property string title: ""
     property string value: ""
+    // Puts the time-range control at the end, for a section with a graph.
+    property bool hasRange: false
 
     width: parent ? parent.width : 0
-    implicitHeight: Math.max(headingText.implicitHeight, valueText.implicitHeight)
+    implicitHeight: Math.max(headingText.implicitHeight, valueText.implicitHeight, hasRange ? headingRange.height : 0)
+
+    RangeControl {
+      id: headingRange
+      visible: parent.hasRange
+      anchors.right: parent.right
+      anchors.verticalCenter: parent.verticalCenter
+    }
 
     PanelSectionHeader {
       id: headingText
@@ -1571,8 +1657,8 @@ Panel {
       fontFamily: root.fontFamily
       elide: Text.ElideRight
       anchors.left: parent.left
-      anchors.right: valueText.visible ? valueText.left : parent.right
-      anchors.rightMargin: valueText.visible ? Style.space(8) : 0
+      anchors.right: valueText.visible ? valueText.left : headingRange.visible ? headingRange.left : parent.right
+      anchors.rightMargin: valueText.visible || headingRange.visible ? Style.space(8) : 0
       anchors.verticalCenter: parent.verticalCenter
     }
 
@@ -1585,10 +1671,71 @@ Panel {
       font.pixelSize: Style.font.caption
       font.bold: true
       elide: Text.ElideRight
-      width: Math.min(implicitWidth, parent.width * 0.62)
-      anchors.right: parent.right
+      width: Math.min(implicitWidth, parent.width * (headingRange.visible ? 0.42 : 0.62))
+      anchors.right: headingRange.visible ? headingRange.left : parent.right
+      anchors.rightMargin: headingRange.visible ? Style.space(8) : 0
       anchors.verticalCenter: parent.verticalCenter
       horizontalAlignment: Text.AlignRight
+    }
+  }
+
+  // A graph over the chosen time range, in the panel's colours.
+  component HistoryGraph: Sparkline {
+    lineColor: root.accent
+    fillColor: Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.16)
+    gridColor: root.chartGrid
+    windowMs: metrics.historyWindowMs
+    endMs: metrics.historyEndMs
+    gapMs: metrics.historyGapMs
+  }
+
+  // The time range, as one segmented control. Every graph has it and they all
+  // move together, so two graphs on screen always cover the same stretch.
+  component RangeControl: Rectangle {
+    id: rangeControl
+
+    width: rangeRow.implicitWidth
+    height: Style.font.caption + Style.space(8)
+    radius: Style.cornerRadius
+    color: root.trackColor
+
+    Row {
+      id: rangeRow
+      height: parent.height
+
+      Repeater {
+        model: History.RANGES
+
+        Rectangle {
+          id: segment
+          required property var modelData
+          readonly property bool selected: HistoryStore.range === modelData.value
+
+          width: Style.space(28)
+          height: rangeRow.height
+          radius: rangeControl.radius
+          color: selected ? Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.32)
+            : segmentMouse.containsMouse ? Style.hoverFillFor(root.foreground, root.accent)
+            : "transparent"
+
+          Text {
+            anchors.centerIn: parent
+            text: segment.modelData.label
+            color: segment.selected || segmentMouse.containsMouse ? root.foreground : root.muted
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.caption
+            font.bold: segment.selected
+          }
+
+          MouseArea {
+            id: segmentMouse
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: HistoryStore.range = segment.modelData.value
+          }
+        }
+      }
     }
   }
 
@@ -1746,7 +1893,10 @@ Panel {
     property real upValue: -1
     property var downPoints: []
     property var upPoints: []
-    property real peak: 0
+    // Both halves share one scale, so the peak is taken across the pair and
+    // printed beside the title. It is the highest point drawn: on the longer
+    // ranges that is an average over the bucket, not a momentary rate.
+    readonly property real peak: Math.max(0, Model.peakValue(downPoints), Model.peakValue(upPoints))
 
     spacing: Style.space(4)
 
@@ -1755,6 +1905,7 @@ Panel {
     SectionHeading {
       title: activity.title
       value: activity.peak > 0 ? "±" + root.formatRate(activity.peak) : ""
+      hasRange: true
     }
 
     Item {
@@ -1778,14 +1929,13 @@ Panel {
       }
     }
 
-    Sparkline {
+    HistoryGraph {
       width: parent.width
       height: Style.space(34)
       points: activity.upPoints
       mirrorPoints: activity.downPoints
-      lineColor: root.accent
       mirrorLineColor: root.secondary
-      gridColor: root.chartGrid
+      fillColor: Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.14)
       fixedMaximum: activity.peak
     }
   }
@@ -1821,6 +1971,7 @@ Panel {
   component SensorRow: Column {
     id: sensorRow
     property string label: ""
+    property string detail: ""
     property string value: "—"
     property real meter: -1
     property color meterColor: root.accent
@@ -1841,12 +1992,27 @@ Panel {
         color: root.foreground
         font.family: root.fontFamily
         font.pixelSize: Style.font.bodySmall
-        // Intel Macs publish labels wider than the panel.
-        elide: Text.ElideRight
+        // Intel Macs publish labels wider than the panel. What tells two of
+        // them apart is often the SMC key at the end, so cut the middle.
+        elide: Text.ElideMiddle
         anchors.left: parent.left
-        anchors.right: sensorValue.left
+        anchors.right: sensorDetail.visible ? sensorDetail.left : sensorValue.left
         anchors.rightMargin: Style.space(8)
         anchors.verticalCenter: parent.verticalCenter
+      }
+
+      Text {
+        id: sensorDetail
+        visible: text !== ""
+        text: sensorRow.detail
+        textFormat: Text.PlainText
+        color: root.muted
+        opacity: 0.7
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+        anchors.right: sensorValue.left
+        anchors.rightMargin: Style.space(8)
+        anchors.baseline: sensorValue.baseline
       }
 
       Text {
@@ -1966,7 +2132,8 @@ Panel {
   }
 
   // One drill-down: a back button over the metric's live reading and its
-  // two-minute history, then the processes that account for it.
+  // history, then the processes that account for it, or on the temperature
+  // pages the sensors.
   component DetailPage: Item {
     id: detailPage
     property string route: ""
@@ -1978,6 +2145,14 @@ Panel {
       ? Math.max(0.000001, Number(root.processValue(route, listRows[0])))
       : 1
     readonly property bool gpuRoute: route === "gpu" || route === "vram"
+    readonly property bool sensorRoute: route === "temp" || route === "gputemp"
+    readonly property var sensorRows: sensorRoute && sensors.rowsMode === route ? sensors.rows : []
+    readonly property var gpuRows: route === "gputemp" && sensors.rowsMode === route ? sensors.gpuRows : []
+
+    readonly property var points: metrics.history(root.routeSeries(route))
+    readonly property var summary: History.summarize(points)
+    readonly property var scale: root.routeScale(route, summary.peak)
+    readonly property var ticks: History.timeTicks(HistoryStore.range, metrics.historyEndMs)
 
     implicitHeight: detailColumn.implicitHeight
 
@@ -2095,43 +2270,162 @@ Panel {
 
         PanelSeparator { foreground: root.foreground }
 
-        Item {
+        SectionHeading {
+          title: "HISTORY"
+          value: root.graphSummary(detailPage.route, detailPage.summary)
+          hasRange: true
+        }
+
+        Column {
           width: parent.width
-          height: Style.space(56)
+          spacing: Style.space(3)
 
-          Sparkline {
-            anchors.fill: parent
-            points: root.routeHistory(detailPage.route)
-            lineColor: root.accent
-            fillColor: Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.16)
-            gridColor: root.chartGrid
-            gridLevels: [0.25, 0.5, 0.75]
-            fixedMaximum: 100
+          Item {
+            width: parent.width
+            height: Style.space(90)
+
+            HistoryGraph {
+              id: detailGraph
+              anchors.fill: parent
+              points: detailPage.points
+              gridLevels: [0.25, 0.5, 0.75]
+              minimum: detailPage.scale.minimum
+              fixedMaximum: detailPage.scale.maximum
+              showPeaks: true
+              timeRules: detailPage.ticks
+            }
+
+            Text {
+              anchors.left: parent.left
+              anchors.top: parent.top
+              text: detailPage.scale.top
+              color: root.muted
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+            }
+
+            Text {
+              anchors.left: parent.left
+              anchors.bottom: parent.bottom
+              text: detailPage.scale.bottom
+              color: root.muted
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+            }
+
+            Text {
+              anchors.centerIn: parent
+              visible: detailPage.points.length < 2
+              text: "Nothing recorded here yet"
+              color: root.muted
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+            }
           }
 
-          Text {
-            anchors.left: parent.left
-            anchors.top: parent.top
-            text: "100%"
-            color: root.muted
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.caption
-          }
+          // Wall-clock labels under the vertical rules, skipping any that
+          // would run off either end.
+          Item {
+            id: tickLabels
+            width: parent.width
+            height: tickMetrics.height
 
-          Text {
-            anchors.right: parent.right
-            anchors.top: parent.top
-            text: "2 MIN"
-            color: root.muted
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.caption
-            font.bold: true
+            TextMetrics {
+              id: tickMetrics
+              text: "00:00"
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+            }
+
+            Repeater {
+              model: detailPage.ticks
+
+              Text {
+                required property var modelData
+                readonly property real centre: tickLabels.width
+                  * (1 - (metrics.historyEndMs - modelData) / metrics.historyWindowMs)
+                x: Math.round(centre - implicitWidth / 2)
+                visible: x >= 0 && x + implicitWidth <= tickLabels.width
+                text: root.tickText(modelData)
+                textFormat: Text.PlainText
+                color: root.muted
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+              }
+            }
           }
         }
 
         PanelSeparator { foreground: root.foreground }
 
+        // The card's own readings, on its temperature page.
+        Column {
+          width: parent.width
+          spacing: Style.space(7)
+          visible: detailPage.gpuRows.length > 0
+
+          SectionHeading { title: "GPU" }
+
+          // Counted rather than bound to the array, so a new reading updates
+          // the rows instead of rebuilding them every couple of seconds.
+          Repeater {
+            model: detailPage.gpuRows.length
+
+            SensorRow {
+              required property int index
+              readonly property var row: detailPage.gpuRows[index] || ({ label: "", value: "", meter: -1 })
+              label: row.label
+              value: row.value
+              meter: row.meter
+            }
+          }
+        }
+
+        Column {
+          width: parent.width
+          spacing: Style.space(7)
+          visible: detailPage.sensorRows.length > 0
+
+          Repeater {
+            model: detailPage.sensorRows.length
+
+            Column {
+              id: sensorEntry
+              required property int index
+              readonly property var row: detailPage.sensorRows[index] || ({ heading: false, label: "", value: -1, limit: -1 })
+              width: parent.width
+              topPadding: row.heading && index > 0 ? Style.space(6) : 0
+
+              SectionHeading {
+                visible: sensorEntry.row.heading
+                title: detailPage.route === "gputemp" ? "TEMPERATURES" : (sensorEntry.row.title || "")
+                value: sensorEntry.row.detail || ""
+              }
+
+              SensorRow {
+                visible: !sensorEntry.row.heading
+                label: sensorEntry.row.label || ""
+                detail: sensorEntry.row.limit > 0 ? "limit " + Math.round(sensorEntry.row.limit) + "°" : ""
+                value: sensorEntry.row.value > 0 ? Math.round(sensorEntry.row.value) + "°C" : "—"
+                meter: root.temperatureBandMeter(sensorEntry.row.value)
+                meterColor: root.sensorColor(sensorEntry.row.value, sensorEntry.row.limit)
+              }
+            }
+          }
+        }
+
+        Text {
+          visible: detailPage.sensorRoute && detailPage.sensorRows.length === 0
+          width: parent.width
+          text: sensors.rowsMode === detailPage.route ? "No temperature sensors found" : "Reading sensors…"
+          textFormat: Text.PlainText
+          color: root.muted
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.bodySmall
+        }
+
         SectionHeading {
+          visible: !detailPage.sensorRoute
           title: "PROCESSES"
           value: root.routeListHeading(detailPage.route)
         }
@@ -2157,7 +2451,7 @@ Panel {
         }
 
         Text {
-          visible: detailPage.listRows.length === 0
+          visible: !detailPage.sensorRoute && detailPage.listRows.length === 0
           width: parent.width
           text: root.processEmptyText(detailPage.route)
           textFormat: Text.PlainText

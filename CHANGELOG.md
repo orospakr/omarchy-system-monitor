@@ -2,6 +2,27 @@
 
 All notable changes to this project will be documented in this file.
 
+## 1.8.0 - 2026-12-23 (orospakr fork)
+
+- Graphs cover 5 minutes, 1 hour, 1 day or 1 week, chosen with a small control
+  on each graph or the keys `1` to `4`. All graphs change together. The old
+  two-minute window is gone
+- History is saved, so graphs survive a restart: 30-second averages of CPU,
+  memory, GPU, GPU memory, temperatures and network, appended once every five
+  minutes to `~/.local/state/harshith.system-monitor/history` and deleted after
+  a week. Recording uses the existing samples and adds no wakeups
+- The TEMP (or HEAT) and GPU TEMP tiles open pages too. The first lists every
+  temperature sensor in the machine by device; the second shows the GPU's
+  power, clocks, voltage, fan and link beside its own sensors
+- Drill-down graphs are taller, carry clock or weekday marks, print the average
+  and peak, and shade the peaks that averaging would hide
+- Lines break where nothing was recorded instead of being drawn across the gap
+- GPU memory is recorded while the panel is closed where the driver has
+  counters for it, so its graph is no longer empty on opening
+- IPC gains `range <5m|1h|1d|1w>` and `drill temp` / `drill gputemp`
+- The dashboard grows a little taller before it scrolls, which keeps the button
+  row in view on machines with a GPU row
+
 ## 1.7.1 - 2026-12-23 (orospakr fork)
 
 - Intel Macs are no longer taken for Apple Silicon. T2 kernels now drive the SMC

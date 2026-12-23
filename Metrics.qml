@@ -1,6 +1,7 @@
 import QtQuick
 import Quickshell
 import Quickshell.Io
+import "History.js" as History
 import "Metrics.js" as Model
 import "Processes.js" as Procs
 
@@ -14,7 +15,6 @@ Item {
   readonly property int openRefreshMs: Math.max(1000, Number(settings.openRefreshSec || 2) * 1000)
   readonly property string configuredInterface: String(settings.networkInterface || "").trim()
   readonly property string activeInterface: configuredInterface !== "" ? configuredInterface : autoInterface
-  readonly property int historyWindowMs: 120000
 
   property real cpuPercent: -1
   property var perCore: []
@@ -206,60 +206,36 @@ Item {
     fanctlProc.running = true
   }
 
-  // ---- Thermal headline history ----
-  // One point per sample tick of whichever value the HEAT tile carries:
-  // package temperature, heatpipe watts, then warmest exposed temperature.
-  property var thermalHistory: []
-  property string lastThermalUnit: ""
-  property double lastThermalRecordMs: 0
-
+  // ---- Thermal headline ----
+  // Whichever value the TEMP or HEAT tile carries: package temperature,
+  // heatpipe watts, then warmest exposed temperature. Watts and degrees are
+  // recorded as separate series, so one graph never mixes the two.
   readonly property real thermalHeadline: cpuTemperature >= 0 ? cpuTemperature : (heatpipeWatts >= 0 ? heatpipeWatts : hottestPlatformTemp)
-  readonly property string thermalHeadlineUnit: cpuTemperature >= 0 ? "°C" : (heatpipeWatts >= 0 ? "W" : "°C")
-  readonly property real thermalPeak: Model.peakValue(thermalHistory)
+  readonly property bool thermalIsWatts: cpuTemperature < 0 && heatpipeWatts >= 0
+  readonly property string thermalHeadlineUnit: thermalIsWatts ? "W" : "°C"
+  readonly property string thermalSeries: thermalIsWatts ? "heat" : "temp"
 
   function recordThermal() {
-    var now = Date.now()
-    if (now - lastThermalRecordMs < 900) return
-    var value = thermalHeadline
-    if (!isFinite(value) || value < 0) return
-    if (thermalHeadlineUnit !== lastThermalUnit) {
-      thermalHistory = []
-      lastThermalUnit = thermalHeadlineUnit
-    }
-    lastThermalRecordMs = now
-    thermalHistory = appendHistory(thermalHistory, now, value)
+    // The package sensor exists but has not been read yet: what the headline
+    // falls back to meanwhile is some other sensor's temperature.
+    if (cpuTempPath !== "" && cpuTemperature < 0) return
+    HistoryStore.record(thermalSeries, thermalHeadline)
   }
 
-  property var cpuHistory: []
-  property var memoryHistory: []
-  property var gpuHistory: []
-  // GPU memory is only read while the panel is open, so this history covers
-  // the time someone has been looking, not the full two minutes. It holds the
-  // tile's percentage: of VRAM on a discrete card, of all RAM on a unified one.
-  property var gpuMemoryHistory: []
-  property var networkDownHistory: []
-  property var networkUpHistory: []
+  // ---- Graph history ----
+  // Kept in HistoryStore, shared with the widget's copies on other monitors.
+  // `key` is one of History.js SERIES; the points follow the chosen range.
+  readonly property int historyWindowMs: History.rangeFor(HistoryStore.range).window
+  readonly property double historyEndMs: HistoryStore.endMs
+  readonly property real historyGapMs: History.gapMs(HistoryStore.range, closedRefreshMs)
 
-  // Both halves of a mirrored chart share one scale, so the peak is taken
-  // across the pair. The panel prints the same number it draws against.
-  readonly property real networkPeak: Math.max(Model.peakValue(networkDownHistory), Model.peakValue(networkUpHistory))
+  function history(key) { return HistoryStore.points(key) }
+
   readonly property real coreMaximum: Model.maximumPercent(perCore)
 
   property var cpuSnapshot: ({})
   property var networkSnapshot: null
   property var diskSnapshot: null
-
-  function appendHistory(current, timestamp, value) {
-    if (!isFinite(value) || value < 0) return current
-    var cutoff = timestamp - historyWindowMs
-    var next = []
-    for (var i = 0; i < current.length; i++) {
-      if (current[i].time >= cutoff) next.push(current[i])
-    }
-    next.push({ time: timestamp, value: value })
-    if (next.length > 130) next = next.slice(next.length - 130)
-    return next
-  }
 
   function updateSensorValue(index, raw) {
     var spec = platformSensorSpecs[index]
@@ -315,8 +291,8 @@ Item {
   }
 
   function recordGpuMemory() {
-    var reading = gpuMemory
-    if (reading.percent >= 0) gpuMemoryHistory = appendHistory(gpuMemoryHistory, Date.now(), reading.percent)
+    // Unified GPUs are measured against RAM, which may not have been read yet.
+    if (memoryTotal > 0) HistoryStore.record("gpumem", gpuMemory.percent)
   }
 
   function sample() {
@@ -330,11 +306,11 @@ Item {
     if (cpuTempPath !== "") temperatureFile.reload()
     if (gpuBusyPath !== "") gpuBusyFile.reload()
     if (gpuTempPath !== "") gpuTemperatureFile.reload()
-    // GPU memory is only shown while the panel is open; polling it on the
-    // closed cadence buys nothing and costs sysfs reads or an fdinfo scan.
-    // GTT first: the history is recorded when the VRAM reading lands.
-    if (panelOpen && gpuGttUsedPath !== "") gpuGttUsedFile.reload()
-    if (panelOpen && gpuVramUsedPath !== "") gpuVramUsedFile.reload()
+    // GTT first: the history is recorded when the VRAM reading lands. Where
+    // the driver has no counters the figure takes a scan of every process, so
+    // that only happens while the panel is open, and the graph has gaps.
+    if (gpuGttUsedPath !== "") gpuGttUsedFile.reload()
+    if (gpuVramUsedPath !== "") gpuVramUsedFile.reload()
     if (panelOpen && gpuMemoryFromFdinfo && !gpuFdinfoProc.running) gpuFdinfoProc.running = true
     for (var i = 0; i < sensorFileViews.count; i++) {
       var sensorFile = sensorFileViews.objectAt(i)
@@ -362,9 +338,8 @@ Item {
     perCore = parsed.cores
     if (parsed.overall < 0) return
     cpuPercent = parsed.overall
-    var now = Date.now()
-    lastSampleMs = now
-    cpuHistory = appendHistory(cpuHistory, now, cpuPercent)
+    lastSampleMs = Date.now()
+    HistoryStore.record("cpu", cpuPercent)
   }
 
   function handleMemory(raw) {
@@ -375,7 +350,7 @@ Item {
     swapPercent = parsed.swapPercent
     swapUsed = parsed.swapUsed
     swapTotal = parsed.swapTotal
-    memoryHistory = appendHistory(memoryHistory, Date.now(), memoryPercent)
+    HistoryStore.record("memory", memoryPercent)
   }
 
   function handleLoad(raw) {
@@ -402,8 +377,8 @@ Item {
       if (elapsed > 0 && elapsed < 30 && rxDelta >= 0 && txDelta >= 0) {
         networkDownBps = rxDelta / elapsed
         networkUpBps = txDelta / elapsed
-        networkDownHistory = appendHistory(networkDownHistory, now, networkDownBps)
-        networkUpHistory = appendHistory(networkUpHistory, now, networkUpBps)
+        HistoryStore.record("netdown", networkDownBps)
+        HistoryStore.record("netup", networkUpBps)
       }
     }
     networkSnapshot = { interfaceName: activeInterface, rx: current.rx, tx: current.tx, time: now }
@@ -435,8 +410,6 @@ Item {
     networkSnapshot = null
     networkDownBps = -1
     networkUpBps = -1
-    networkDownHistory = []
-    networkUpHistory = []
   }
 
   onPanelOpenChanged: {
@@ -589,7 +562,7 @@ Item {
     printErrors: false
     onLoaded: {
       root.gpuPercent = Model.parseGpuPercent(text())
-      if (root.gpuPercent >= 0) root.gpuHistory = root.appendHistory(root.gpuHistory, Date.now(), root.gpuPercent)
+      HistoryStore.record("gpu", root.gpuPercent)
     }
     onLoadFailed: root.gpuPercent = -1
   }
@@ -602,6 +575,7 @@ Item {
     onLoaded: {
       var value = Number(String(text()).trim()) / 1000
       root.gpuTemperature = isFinite(value) && value > 0 ? value : -1
+      HistoryStore.record("gputemp", root.gpuTemperature)
     }
     onLoadFailed: root.gpuTemperature = -1
   }
@@ -900,7 +874,10 @@ Item {
     }
   }
 
+  Component.onDestruction: HistoryStore.release()
+
   Component.onCompleted: {
+    HistoryStore.feeders++
     discoveryProc.running = true
     sample()
   }
